@@ -5,7 +5,7 @@
   // =========================================================================
   // 1. Config & Seed Data (Pure)
   // =========================================================================
-  const SCRIPT_VERSION = '2.11.0'; // Shown in the panel; keep in step with @version
+  const SCRIPT_VERSION = '2.12.0'; // Shown in the panel; keep in step with @version
   const IN_APP = true; // The Fit Rater app is built from this file, with this set to true
   const SCHEMA_VERSION = 1;
   const DB_NAME = 'kpop-fit-rater';
@@ -1558,9 +1558,10 @@
     if (!s.status) s.status = 'draft';
     s.pinned = Boolean(s.pinned);
     if (!s.meta || typeof s.meta !== 'object') {
-      s.meta = { show: '', date: '', song: '', era: '', videoTitle: '', manualFields: [] };
+      s.meta = { show: '', date: '', song: '', era: '', outfitName: '', videoTitle: '', manualFields: [] };
     }
     s.meta.era = typeof s.meta.era === 'string' ? s.meta.era.trim().slice(0, 40) : '';
+    s.meta.outfitName = typeof s.meta.outfitName === 'string' ? s.meta.outfitName.trim().slice(0, 24) : '';
     if (!Array.isArray(s.meta.manualFields)) s.meta.manualFields = [];
     if (!Array.isArray(s.order)) s.order = [];
     if (!s.members || typeof s.members !== 'object') s.members = {};
@@ -1588,8 +1589,10 @@
     return number > 1 ? `${videoOf(videoId)}~${number}` : videoOf(videoId);
   }
 
-  // 'Outfit 2' and up. The first has no label, since most videos have just one.
+  // Custom outfit name if set, otherwise 'Outfit 2' and up (first has no label by default).
   function outfitLabel(s) {
+    const custom = s && s.meta && typeof s.meta.outfitName === 'string' ? s.meta.outfitName.trim() : '';
+    if (custom) return custom;
     const n = outfitNumber(s && s.videoId);
     return n > 1 ? `Outfit ${n}` : '';
   }
@@ -1845,6 +1848,7 @@
       videoId: videoOf(frame.videoId),
       sessionId: session ? session.videoId : frame.videoId,
       outfit: outfitNumber(session ? session.videoId : frame.videoId),
+      outfitName: meta.outfitName || '',
       videoUrl: `${watchUrl(frame.videoId)}&t=${seconds}s`,
       videoTitle: meta.videoTitle || info.videoTitle || '',
       time: Number(frame.time) || 0,
@@ -2440,7 +2444,8 @@
 
     for (const key of ['groupId', 'status', 'pinned']) out[key] = pick(out[key], base[key], theirs[key]);
     for (const key of Object.keys(theirs.meta)) {
-      if (key !== 'manualFields') out.meta[key] = pick(out.meta[key], base.meta[key], theirs.meta[key]);
+      // A field that is newer than the app's copy counts as empty there
+      if (key !== 'manualFields') out.meta[key] = pick(out.meta[key] || '', base.meta[key] || '', theirs.meta[key]);
     }
     out.meta.manualFields = [...new Set([...(out.meta.manualFields || []), ...theirs.meta.manualFields])];
 
@@ -3783,6 +3788,7 @@
         }
         const iw = im.naturalWidth || im.width;
         const ih = im.naturalHeight || im.height;
+        if (!(iw > 0 && ih > 0) || !(box.w > 0 && box.h > 0)) return;
         const k = Math.min(box.w / iw, box.h / ih);
         ctx.drawImage(im, box.x + (box.w - iw * k) / 2, box.y + (box.h - ih * k) / 2, iw * k, ih * k);
       },
@@ -4118,7 +4124,7 @@
     ctx.font = boldFont(size * 1.25);
     const scoreW = score ? ctx.measureText(score).width + pad * 0.8 : 0;
     ctx.font = plainFont(size);
-    const nameW = Math.min(ctx.measureText(member.name).width, t.w - scoreW - pad * 2);
+    const nameW = Math.max(0, Math.min(ctx.measureText(member.name).width, t.w - scoreW - pad * 2));
     const h = size * 1.55;
     ctx.fillStyle = pal.label;
     ctx.fillRect(t.x, t.y + t.h - h, scoreW + nameW + pad * 2, h);
@@ -4854,6 +4860,7 @@
   let pageVideoId = ''; // Video on the page, which can move on while a session stays open
   let pageHasSaved = false;
   let videoOutfits = []; // Session ids of the open video's outfits, in order
+  let outfitNames = {}; // Their own names, by session id, for the ones that have one
   let addingOutfit = false;
   let loadToken = 0;
   let activeTab = 'session'; // 'session' | 'members' | 'library' | 'export' | 'settings'
@@ -5148,7 +5155,9 @@
   }
 
   async function listOutfits(videoId) {
-    return (await SessionStore.listSessions()).filter((s) => videoOf(s.videoId) === videoOf(videoId) && !isUntouchedSession(s));
+    const target = videoOf(videoId);
+    if (!target) return [];
+    return (await SessionStore.listSessions()).filter((s) => videoOf(s.videoId) === target && !isUntouchedSession(s));
   }
 
   // Whether the video has a session worth offering, whichever outfit it is
@@ -5162,7 +5171,10 @@
     addingOutfit = true;
     const from = session;
     try {
-      if (dirtySave) await saveSessionNow(false);
+      if (dirtySave) {
+        const saved = await saveSessionNow(false);
+        if (!saved || !saved.ok) return;
+      }
       const numbers = [...await listOutfits(from.videoId), from].map((s) => outfitNumber(s.videoId));
       if (session !== from) return;
       const next = createEmptySession(outfitId(from.videoId, Math.max(...numbers) + 1), { id: from.groupId, members: activeSessionMembers(from) }, {});
@@ -5228,6 +5240,7 @@
       if (token !== loadToken) return; // A newer load took over
       if (existing) videoId = existing.videoId;
       videoOutfits = [...new Set([...outfits.map((s) => s.videoId), videoId])].sort((a, b) => outfitNumber(a) - outfitNumber(b));
+      outfitNames = Object.fromEntries(outfits.map((s) => [s.videoId, s.meta.outfitName]));
       if (create) {
         session = existing || createEmptySession(videoId, null, {});
         session.startedByUser = true;
@@ -5316,6 +5329,35 @@
     toggleDrawer(true);
     renderActiveTab();
     return false;
+  }
+
+  function outfitTabLabel(id) {
+    const name = session && id === session.videoId ? session.meta.outfitName : outfitNames[id];
+    return name || `Outfit ${outfitNumber(id)}`;
+  }
+
+  // Passes a staged picture to another outfit of the same video. The other outfit is saved first,
+  // so the picture is never without a place.
+  async function moveStagedToOutfit(frameId, targetId) {
+    const from = session;
+    const item = from.staging.find((x) => x.frameId === frameId);
+    if (!item) return;
+    const target = await SessionStore.getSession(targetId);
+    if (!target) throw new Error('that outfit no longer exists.');
+    if (!target.staging.some((x) => x.frameId === frameId)) {
+      if (target.staging.length >= settings.maxStaging) throw new Error(`its staging is full (${settings.maxStaging}).`);
+      target.staging.unshift({ frameId, time: item.time });
+      const res = await SessionStore.saveSessionWithRevision(target, target.revision, false);
+      if (res.conflict) throw new Error('that outfit was just changed in another tab. Try again.');
+    }
+    if (session !== from) return; // Another session was opened meanwhile, so the picture stays in both
+    pushUndo('move picture to another outfit', session);
+    session.staging = session.staging.filter((x) => x.frameId !== frameId);
+    selectedStagingId = '';
+    movedInto.add(targetId);
+    scheduleSave();
+    logStatus(`Moved picture to ${outfitTabLabel(targetId)}.`, 'ok');
+    renderActiveTab();
   }
 
   function stagingFullMessage() {
@@ -5864,12 +5906,15 @@
         onDrop(after, node.dataset.id);
         return;
       }
-      before.forEach((id) => list.appendChild(items().find((n) => n.dataset.id === id)));
+      before.forEach((id) => {
+        const match = items().find((n) => n.dataset.id === id);
+        if (match) list.appendChild(match);
+      });
     };
 
     list.addEventListener('pointerdown', (e) => {
       const node = items().find((n) => n.contains(e.target));
-      if (drag || !node || e.button !== 0 || e.target.closest('button')) return;
+      if (drag || !node || e.button !== 0 || (e.target && e.target.closest && e.target.closest('button'))) return;
       const box = node.getBoundingClientRect();
       drag = { node, pointerId: e.pointerId, startX: e.clientX, startY: e.clientY, grabX: e.clientX - box.left, grabY: e.clientY - box.top, before: ids(), moved: false };
       try { node.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
@@ -8358,17 +8403,51 @@
     if (videoOutfits.length > 1) {
       for (const id of videoOutfits) {
         const active = id === session.videoId;
-        const b = el('button', `btn sm ${active ? 'active' : ''}`, `Outfit ${outfitNumber(id)}`);
+        const b = el('button', `btn sm ${active ? 'active' : ''}`, outfitTabLabel(id));
         b.type = 'button';
         if (active) b.setAttribute('aria-current', 'true');
         else b.addEventListener('click', () => loadVideoSession(id));
         outfitRow.appendChild(b);
       }
     }
+    const renameOutfitBtn = el('button', 'btn sm', 'Rename outfit');
+    renameOutfitBtn.type = 'button';
+    renameOutfitBtn.title = 'Give this outfit a short label like Intro, Black fit, or Encore';
+    renameOutfitBtn.addEventListener('click', () => {
+      if (outfitRow.querySelector('.outfit-rename-inp')) return;
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      inp.className = 'outfit-rename-inp';
+      inp.maxLength = 24;
+      inp.placeholder = `Outfit ${outfitNumber(session.videoId)}`;
+      inp.value = (session.meta && session.meta.outfitName) || '';
+      inp.style.maxWidth = '140px';
+      const saveBtn = el('button', 'btn sm primary', 'Save');
+      saveBtn.type = 'button';
+      const cancelBtn = el('button', 'btn sm', 'Cancel');
+      cancelBtn.type = 'button';
+      const commit = () => {
+        pushUndo('rename outfit', session);
+        session.meta.outfitName = inp.value.trim().slice(0, 24);
+        scheduleSave();
+        renderActiveTab();
+      };
+      inp.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); commit(); }
+        else if (e.key === 'Escape') { e.preventDefault(); renderActiveTab(); }
+      });
+      saveBtn.addEventListener('click', commit);
+      cancelBtn.addEventListener('click', () => renderActiveTab());
+      renameOutfitBtn.style.display = 'none';
+      outfitRow.append(inp, saveBtn, cancelBtn);
+      inp.focus();
+      inp.select();
+    });
     const addOutfitBtn = el('button', 'btn sm', '+ New outfit');
     addOutfitBtn.type = 'button';
     addOutfitBtn.title = 'Rate another outfit from this video, with its own photos and scores';
     addOutfitBtn.addEventListener('click', addOutfit);
+    if (videoOutfits.length > 1 || (session.meta && session.meta.outfitName)) outfitRow.appendChild(renameOutfitBtn);
     if (!IN_APP) outfitRow.appendChild(addOutfitBtn);
     metaCard.appendChild(outfitRow);
 
@@ -8600,7 +8679,32 @@
       }
       stageCard.appendChild(strip);
       if (selectedStagingId) {
-        stageCard.appendChild(el('div', 'muted', 'Now press that member\'s number (1–9) or click "Assign". Esc cancels.'));
+        const hintRow = el('div', 'row-between');
+        hintRow.appendChild(el('div', 'muted', 'Now press that member\'s number (1–9) or click "Assign". Esc cancels.'));
+        const otherOutfits = videoOutfits.filter((id) => id !== session.videoId);
+        if (otherOutfits.length > 0) {
+          const moveSel = document.createElement('select');
+          moveSel.style.maxWidth = '170px';
+          moveSel.setAttribute('aria-label', 'Move selected picture to another outfit');
+          moveSel.appendChild(new Option('Move to outfit…', ''));
+          for (const id of otherOutfits) {
+            moveSel.appendChild(new Option(outfitTabLabel(id), id));
+          }
+          moveSel.addEventListener('change', async () => {
+            if (!moveSel.value) return;
+            moveSel.disabled = true;
+            try {
+              await moveStagedToOutfit(selectedStagingId, moveSel.value);
+            } catch (err) {
+              logStatus(`Could not move the picture: ${err.message}`, 'warn');
+              moveSel.value = '';
+            } finally {
+              moveSel.disabled = false;
+            }
+          });
+          hintRow.appendChild(moveSel);
+        }
+        stageCard.appendChild(hintRow);
       }
     }
     // Dropping a member's picture here sends it back to staging
@@ -9360,6 +9464,27 @@
   const LIBRARY_PAGE = 60;
   let libraryScope = 'all'; // 'all' | 'video'
   let libraryLimit = LIBRARY_PAGE;
+  const libraryQuery = { text: '', group: '', favorite: false };
+
+  function filterLibraryRows(rows, statusFilter, query) {
+    const words = normalizeText((query && query.text) || '').split(' ').filter(Boolean);
+    const group = (query && query.group) || '';
+    const favOnly = Boolean(query && query.favorite);
+    return rows.filter(({ details: d }) => {
+      if (statusFilter !== 'all' && d.place !== statusFilter) return false;
+      if (group && d.group !== group) return false;
+      if (favOnly && !d.favorite) return false;
+      if (words.length) {
+        const hay = normalizeText([
+          d.member, d.group, d.song, d.videoTitle, d.note,
+          Array.isArray(d.tags) ? d.tags.join(' ') : '',
+          d.videoId, d.outfitName,
+        ].join(' '));
+        if (!words.every((w) => hay.includes(w))) return false;
+      }
+      return true;
+    });
+  }
 
   async function loadCaptureRows(wanted) {
     const [frames, sessions] = await Promise.all([SessionStore.listCaptures(), SessionStore.listSessions()]);
@@ -10261,15 +10386,31 @@
     }
     libCard.appendChild(statusBar);
 
+    const filterRow = el('div', 'row');
+    const searchInp = document.createElement('input');
+    searchInp.type = 'text';
+    searchInp.placeholder = 'Search member, group, song, tag…';
+    searchInp.value = libraryQuery.text;
+    searchInp.style.flex = '1 1 160px';
+    searchInp.style.minWidth = '130px';
+    const groupSel = document.createElement('select');
+    groupSel.style.maxWidth = '150px';
+    groupSel.style.display = 'none';
+    groupSel.setAttribute('aria-label', 'Filter captures by group');
+    const favBtn = el('button', `btn sm fav-btn ${libraryQuery.favorite ? 'is-fav active' : ''}`, libraryQuery.favorite ? '♥ Favorites' : '♡ Favorites');
+    favBtn.type = 'button';
+    favBtn.setAttribute('aria-pressed', String(Boolean(libraryQuery.favorite)));
+    const clearBtn = el('button', 'btn sm', 'Clear');
+    clearBtn.type = 'button';
+    clearBtn.style.display = 'none';
+    filterRow.append(searchInp, groupSel, favBtn, clearBtn);
+    libCard.appendChild(filterRow);
+
     const actRow = el('div', 'row');
     const zipBtn = el('button', 'btn sm primary', 'Export images');
     zipBtn.type = 'button';
     zipBtn.disabled = true;
     zipBtn.title = 'Full-size images, sorted the way you chose in Settings';
-    zipBtn.addEventListener('click', () => runSave(zipBtn, () => {
-      const scope = libraryScope === 'video' ? `-${pageVideoId || activeVideoId}` : '';
-      return savePictures(() => loadCaptureRows(inLibraryScope), `kpop-fit-captures${scope}-${today()}`);
-    }));
     const delVideoSel = document.createElement('select');
     delVideoSel.style.maxWidth = '220px';
     delVideoSel.style.display = 'none';
@@ -10281,16 +10422,98 @@
     actRow.append(zipBtn, delVideoSel, bulkDelBtn);
     libCard.appendChild(renderFolderRow(token));
     libCard.appendChild(actRow);
+    const infoSlot = el('div', '');
     const grid = el('div', 'library-grid');
-    libCard.appendChild(grid);
+    const moreSlot = el('div', '');
+    libCard.append(infoSlot, grid, moreSlot);
     bodyEl.appendChild(libCard);
 
     loadCaptureRows(inLibraryScope).then((rows) => {
       if (token !== renderToken) return;
-      const total = rows.reduce((n, x) => n + x.size, 0);
+      const totalBytes = rows.reduce((n, x) => n + x.size, 0);
       const unlinked = rows.filter((x) => x.details.place === 'library');
-      countEl.textContent = `${rows.length} capture${rows.length === 1 ? '' : 's'} (${formatBytes(total)})`;
-      zipBtn.disabled = rows.length === 0;
+      const groups = [...new Set(rows.map((x) => x.details.group).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+      if (groups.length > 1) {
+        if (libraryQuery.group && !groups.includes(libraryQuery.group)) libraryQuery.group = '';
+        groupSel.style.display = '';
+        groupSel.appendChild(new Option('All groups', ''));
+        for (const g of groups) groupSel.appendChild(new Option(g, g));
+        groupSel.value = libraryQuery.group;
+      }
+
+      const renderFiltered = () => {
+        const hasFilters = Boolean(libraryStatusFilter !== 'all' || libraryQuery.text.trim() || libraryQuery.group || libraryQuery.favorite);
+        const filteredRows = filterLibraryRows(rows, libraryStatusFilter, libraryQuery);
+        clearBtn.style.display = hasFilters ? '' : 'none';
+        const shownLabel = hasFilters
+          ? `${filteredRows.length} shown · ${rows.length} total (${formatBytes(totalBytes)})`
+          : `${rows.length} capture${rows.length === 1 ? '' : 's'} (${formatBytes(totalBytes)})`;
+        countEl.textContent = shownLabel;
+        zipBtn.disabled = filteredRows.length === 0;
+        zipBtn.textContent = hasFilters ? `Export filtered (${filteredRows.length})` : 'Export images';
+
+        clearChildren(infoSlot);
+        clearChildren(grid);
+        clearChildren(moreSlot);
+
+        if (rows.length === 0) {
+          infoSlot.appendChild(el('div', 'muted', 'No captures here yet.'));
+          return;
+        }
+        if (unlinked.length === 0) {
+          infoSlot.appendChild(el('div', 'muted', `All ${rows.length} capture${rows.length === 1 ? ' is' : 's are'} still used by saved sessions or staging. Remove them there (or delete the session in History) to unlock deleting them here.`));
+        }
+        if (filteredRows.length === 0) {
+          infoSlot.appendChild(el('div', 'muted', 'No captures match this filter.'));
+          return;
+        }
+        for (const { details: d } of filteredRows.slice(0, libraryLimit)) grid.appendChild(renderLibraryItem(d, token));
+        if (filteredRows.length > libraryLimit) {
+          const more = el('button', 'btn sm', `Show more (${filteredRows.length - libraryLimit} left)`);
+          more.type = 'button';
+          more.addEventListener('click', () => {
+            libraryLimit += LIBRARY_PAGE;
+            renderFiltered();
+          });
+          moreSlot.appendChild(more);
+        }
+      };
+
+      zipBtn.addEventListener('click', () => runSave(zipBtn, () => {
+        const scope = libraryScope === 'video' ? `-${pageVideoId || activeVideoId}` : '';
+        return savePictures(
+          async () => filterLibraryRows(await loadCaptureRows(inLibraryScope), libraryStatusFilter, libraryQuery),
+          `kpop-fit-captures${scope}-${today()}`
+        );
+      }));
+
+      searchInp.addEventListener('input', () => {
+        libraryQuery.text = searchInp.value;
+        libraryLimit = LIBRARY_PAGE;
+        renderFiltered();
+      });
+      groupSel.addEventListener('change', () => {
+        libraryQuery.group = groupSel.value;
+        libraryLimit = LIBRARY_PAGE;
+        renderFiltered();
+      });
+      favBtn.addEventListener('click', () => {
+        libraryQuery.favorite = !libraryQuery.favorite;
+        favBtn.textContent = libraryQuery.favorite ? '♥ Favorites' : '♡ Favorites';
+        favBtn.classList.toggle('is-fav', libraryQuery.favorite);
+        favBtn.classList.toggle('active', libraryQuery.favorite);
+        favBtn.setAttribute('aria-pressed', String(libraryQuery.favorite));
+        libraryLimit = LIBRARY_PAGE;
+        renderFiltered();
+      });
+      clearBtn.addEventListener('click', () => {
+        libraryQuery.text = '';
+        libraryQuery.group = '';
+        libraryQuery.favorite = false;
+        libraryStatusFilter = 'all';
+        libraryLimit = LIBRARY_PAGE;
+        renderActiveTab();
+      });
 
       // Group unlinked captures by video so you can delete a whole video in one click
       const byVideo = new Map();
@@ -10369,33 +10592,10 @@
         });
       });
 
-      if (rows.length === 0) {
-        libCard.appendChild(el('div', 'muted', 'No captures here yet.'));
-        return;
-      }
-      if (unlinked.length === 0) {
-        libCard.appendChild(el('div', 'muted', `All ${rows.length} capture${rows.length === 1 ? ' is' : 's are'} still used by saved sessions or staging. Remove them there (or delete the session in History) to unlock deleting them here.`));
-      }
-      const filteredRows = libraryStatusFilter === 'all'
-        ? rows
-        : rows.filter((x) => x.details.place === libraryStatusFilter);
-      if (filteredRows.length === 0) {
-        libCard.appendChild(el('div', 'muted', 'No captures match this filter.'));
-        return;
-      }
-      for (const { details: d } of filteredRows.slice(0, libraryLimit)) grid.appendChild(renderLibraryItem(d, token));
-      if (filteredRows.length > libraryLimit) {
-        const more = el('button', 'btn sm', `Show more (${filteredRows.length - libraryLimit} left)`);
-        more.type = 'button';
-        more.addEventListener('click', () => {
-          libraryLimit += LIBRARY_PAGE;
-          renderActiveTab();
-        });
-        libCard.appendChild(more);
-      }
+      renderFiltered();
     }).catch((err) => {
       if (token !== renderToken) return;
-      libCard.appendChild(el('div', 'muted', `Could not load captures: ${err.message}`));
+      infoSlot.appendChild(el('div', 'muted', `Could not load captures: ${err.message}`));
     });
   }
 
@@ -10407,10 +10607,11 @@
       if (token === renderToken && url) img.src = url;
     }).catch(() => {});
     item.appendChild(img);
-    const title = el('div', '', d.member || (d.place === 'staging' ? 'In staging' : 'Unassigned'));
+    const titleText = (d.member || (d.place === 'staging' ? 'In staging' : 'Unassigned')) + (d.favorite ? ' ♥' : '');
+    const title = el('div', '', titleText);
     item.appendChild(title);
     const placeLabel = d.place === 'member' ? 'In session' : d.place === 'staging' ? 'In staging' : 'Unused';
-    const sub = el('div', 'muted', [d.group, d.song, outfitLabel({ videoId: d.sessionId }), formatTime(d.time), placeLabel].filter(Boolean).join(' · '));
+    const sub = el('div', 'muted', [d.group, d.song, outfitLabel({ videoId: d.sessionId, meta: d }), formatTime(d.time), placeLabel].filter(Boolean).join(' · '));
     sub.title = d.videoTitle || d.videoId;
     item.appendChild(sub);
 
@@ -10525,7 +10726,10 @@
     const isActive = s.videoId === activeVideoId;
     await cleanUpStorage(isActive ? '' : activeVideoId, isActive ? undefined : collectUndoFrameIds());
     if (isActive) await loadVideoSession(pageVideoId, { skipFlush: true, latest: true });
-    else renderActiveTab();
+    else {
+      videoOutfits = videoOutfits.filter((id) => id !== s.videoId);
+      renderActiveTab();
+    }
   }
 
   function renderSessionItem({ session: s, matched }, token) {
@@ -11242,14 +11446,17 @@
       });
       lbl.appendChild(sel);
       ctrl.appendChild(lbl);
-      const saveAll = el('button', 'btn sm', `Save all ${soloMembers.length} members`);
+      const saveAllLabel = `Save all ${soloMembers.length} members`;
+      const saveAll = el('button', 'btn sm', saveAllLabel);
       saveAll.type = 'button';
       saveAll.addEventListener('click', async () => {
         saveAll.disabled = true;
         try {
           const folder = await openDestination();
           let where = '';
-          for (const m of soloMembers) {
+          for (let i = 0; i < soloMembers.length; i++) {
+            const m = soloMembers[i];
+            if (saveAll.isConnected) saveAll.textContent = `Saving ${i + 1}/${soloMembers.length}…`;
             const canvas = await renderActiveCard({ soloId: m.id });
             where = await saveFile(folder, await canvasToBlob(canvas, 'image/png', 1), getFilename(m.name));
           }
@@ -11257,7 +11464,10 @@
         } catch (err) {
           logStatus(`Save failed: ${err.message}`, 'err');
         } finally {
-          if (saveAll.isConnected) saveAll.disabled = false;
+          if (saveAll.isConnected) {
+            saveAll.textContent = saveAllLabel;
+            saveAll.disabled = false;
+          }
         }
       });
       ctrl.appendChild(saveAll);
@@ -12549,6 +12759,7 @@
   let appWindow = null;
   let sending = false;
   let sendAgain = false;
+  const movedInto = new Set(); // Other outfits that got a picture, to send along with the open one
   let autoSendTimer = null;
 
   function appIsOpen() {
@@ -12622,11 +12833,14 @@
 
   async function sendOpenSession() {
     const s = await savedOpenSession();
-    const ids = new Set(sessionFrameIds(s));
+    const others = [...movedInto].filter((id) => id !== s.videoId);
+    const sessions = [s, ...(await SessionStore.listSessions()).filter((x) => others.includes(x.videoId))];
+    const ids = new Set(sessions.flatMap(sessionFrameIds));
     const captures = (await SessionStore.listCaptures()).filter((f) => ids.has(f.id));
-    const res = await sendSessions([s], captures, {});
+    const res = await sendSessions(sessions, captures, {});
     if (res.missingSessions + res.missingPhotos > 0) throw new Error(`The app is missing ${res.missingPhotos} photos. Try again.`);
-    rememberSent([s]);
+    rememberSent(sessions);
+    others.forEach((id) => movedInto.delete(id));
     return res;
   }
 
