@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fit Rater: send test</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: light dark; --bg: #fafafa; --fg: #17171c; --dim: #62626e; --line: #dcdce3; --ok: #14713a; --bad: #b3261e; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #131318; --fg: #f1f1f5; --dim: #a3a3b0; --line: #34343f; --ok: #6fd498; --bad: #ff9a90; } }
+  * { box-sizing: border-box; }
+  body { margin: 0 auto; max-width: 720px; padding: 32px 24px; background: var(--bg); color: var(--fg); font: 16px/1.5 system-ui, sans-serif; }
+  h1 { margin: 0 0 4px; font-size: 24px; }
+  p { margin: 0 0 20px; color: var(--dim); }
+  ul { margin: 0 0 20px; padding: 0; list-style: none; border-top: 1px solid var(--line); }
+  li { display: grid; grid-template-columns: 76px 1fr; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); }
+  li b { color: var(--dim); font-weight: 600; }
+  li.ok b { color: var(--ok); }
+  li.bad b { color: var(--bad); }
+  li small { display: block; color: var(--dim); font-size: 14px; }
+  #photos { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-top: 20px; }
+  #photos img { width: 100%; border-radius: 4px; display: block; }
+  button { font: inherit; padding: 8px 16px; border: 1px solid var(--line); border-radius: 6px; background: none; color: inherit; cursor: pointer; }
+  button:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+</style>
+</head>
+<body>
+<h1>Fit Rater: send test</h1>
+<p id="status" role="status">Waiting for photos. Press “Send test photos” on a YouTube video.</p>
+<ul id="checks"></ul>
+<button id="copy" type="button">Copy results</button>
+<div id="photos"></div>
+<script src="receive.js"></script>
+</body>
+</html>
