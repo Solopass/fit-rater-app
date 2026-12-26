@@ -5,7 +5,7 @@
   // =========================================================================
   // 1. Config & Seed Data (Pure)
   // =========================================================================
-  const SCRIPT_VERSION = '3.0.0'; // Shown in the panel; keep in step with @version
+  const SCRIPT_VERSION = '3.1.0'; // Shown in the panel; keep in step with @version
   const IN_APP = true; // The Fit Rater app is built from this file, with this set to true
   const SCHEMA_VERSION = 1;
   const DB_NAME = 'kpop-fit-rater';
@@ -1293,6 +1293,12 @@
       [4, '4 columns'],
       [5, '5 columns'],
     ],
+    capturesLayout: [
+      ['auto', 'Same as the look'],
+      ['lookbook', 'Lookbook'],
+      ['photocard', 'Photocards'],
+      ['musicshow', 'Music show'],
+    ],
   });
 
   // The part of a setup that belongs to the card. Export presets save and apply only these.
@@ -1318,7 +1324,7 @@
     customThemeBg: '#0f0f14',
     customThemeAccent: '#8b5cf6',
     tags: null, // null = DEFAULT_TAGS
-    ...Object.fromEntries(['cardTheme', 'photoSize', 'lookColors', 'cardColumns'].map((key) => [key, SETTING_OPTIONS[key][0][0]])),
+    ...Object.fromEntries(['cardTheme', 'photoSize', 'lookColors', 'cardColumns', 'capturesLayout'].map((key) => [key, SETTING_OPTIONS[key][0][0]])),
   });
   DEFAULT_SETTINGS.hotkeys.rate = { code: 'KeyR', alt: true, shift: true, ctrl: false, enabled: true };
 
@@ -2530,6 +2536,124 @@
       }
     }
     return out;
+  }
+
+  // --- Captures page ---
+
+  function formatStageDate(date) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(date || '').trim());
+    const month = m && ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][m[2] - 1];
+    return month ? `${Number(m[3])} ${month} ${m[1]}` : String(date || '').trim();
+  }
+
+  // Newest first. Stages without a date come last.
+  function compareStageDates(a, b) {
+    return b.date.localeCompare(a.date) || b.createdAt - a.createdAt;
+  }
+
+  // A saved session as the captures page shows it: what was performed, and one fit per member
+  // who has a photo or a score. Pass sessions through linkSessionNames first.
+  function toStage(s, groupNames) {
+    const meta = s.meta || {};
+    const text = (value) => String(value || '').trim();
+    const group = groupNames[s.groupId] || '';
+    const stage = {
+      id: s.videoId,
+      groupId: s.groupId || '',
+      group,
+      song: [text(meta.song) || (text(meta.show) ? '' : text(meta.videoTitle)), outfitLabel(s)].filter(Boolean).join(', ') || 'Untitled stage',
+      show: text(meta.show),
+      date: text(meta.date),
+      when: formatStageDate(meta.date),
+      createdAt: Number(s.createdAt) || 0,
+    };
+    stage.fits = activeSessionMembers(s)
+      .filter((m) => m.frameId || normalizeScore(m.score) !== null)
+      .map((m) => {
+        const name = text(m.name) || 'No name';
+        return {
+          ...stage,
+          key: `${stage.groupId}|${nameKey(name)}`,
+          name,
+          frameId: m.frameId || '',
+          crop: m.crop,
+          score: normalizeScore(m.score),
+          favorite: Boolean(m.favorite),
+          tags: m.tags || [],
+          line: text(m.note) || (m.tags || []).join(', '),
+        };
+      });
+    stage.average = computeSessionRatings(stage.fits).average;
+    return stage;
+  }
+
+  // Tags in use, with Cute fit first and then the most used
+  function fitTags(fits) {
+    const counts = new Map();
+    for (const f of fits) for (const t of new Set(f.tags)) counts.set(t, (counts.get(t) || 0) + 1);
+    const first = (t) => Number(t === 'Cute fit');
+    return [...counts].sort(([a, n], [b, m]) => first(b) - first(a) || m - n || a.localeCompare(b)).map(([t]) => t);
+  }
+
+  // Best first, and the newest first among equals. Equal fits share a rank.
+  function rankFits(fits, { tag, groupId }) {
+    const sorted = fits
+      .filter((f) => f.score !== null && (!tag || f.tags.includes(tag)) && (!groupId || f.groupId === groupId))
+      .sort((a, b) => compareFits(a, b) || compareStageDates(a, b));
+    return sorted.map((f) => ({ ...f, rank: sorted.findIndex((x) => compareFits(x, f) === 0) + 1 }));
+  }
+
+  // The same member side by side, then members only one stage has. Stages with nobody in common
+  // go best against best.
+  function pairStages(a, b) {
+    const left = [...a.fits].sort(compareFits);
+    const right = [...b.fits].sort(compareFits);
+    const pairs = [];
+    const shared = left.some((x) => right.some((y) => y.key === x.key));
+    for (const fit of shared ? a.fits : left) {
+      const at = shared ? right.findIndex((y) => y.key === fit.key) : 0;
+      pairs.push({ a: fit, b: (at >= 0 && right.splice(at, 1)[0]) || null });
+    }
+    pairs.push(...right.map((fit) => ({ a: null, b: fit })));
+    pairs.sort((x, y) => Number(!x.a || !x.b) - Number(!y.a || !y.b));
+    return pairs.map((p) => {
+      const names = [...new Set([p.a, p.b].filter(Boolean).map((f) => f.name))];
+      const diff = p.a && p.b && p.a.score !== null && p.b.score !== null ? p.b.score - p.a.score : null;
+      return { ...p, name: names.join(' / '), diff };
+    });
+  }
+
+  // Everyone with a photo, the ones with the most stages first
+  function timelinePeople(fits) {
+    const people = new Map();
+    for (const f of fits) {
+      const p = people.get(f.key) || { key: f.key, name: f.name, group: f.group, count: 0 };
+      p.count += 1;
+      people.set(f.key, p);
+    }
+    return [...people.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  }
+
+  // One member's fits, oldest first with undated ones at the end. `year` is set where it changes.
+  function memberTimeline(fits, key) {
+    const own = fits.filter((f) => f.key === key)
+      .sort((a, b) => Number(!a.date) - Number(!b.date) || compareStageDates(b, a));
+    const best = Math.max(...own.map((f) => f.score ?? -1));
+    const yearOf = (f) => (f ? f.date.slice(0, 4) || 'No date' : '');
+    return own.map((f, i) => ({
+      ...f,
+      year: yearOf(f) === yearOf(own[i - 1]) ? '' : yearOf(f),
+      best: f.score !== null && f.score === best,
+    }));
+  }
+
+  // Lines for a score graph from 10 down to at least 7, lower when a score needs it
+  function scoreGridLines(scores) {
+    const low = Math.min(7, ...scores.map((s) => Math.floor(s)));
+    const step = low < 5 ? 2 : 1;
+    const lines = [];
+    for (let v = 10; v > low - step; v -= step) lines.push(v);
+    return lines;
   }
   /* __KFR_CORE_END__ */
 
@@ -5522,6 +5646,259 @@
       .in-popout.look-musicshow .rate-stage { margin: 0; width: min(100%, calc(100vh - 290px)); }
       .in-popout.look-musicshow .rate-headline { margin-left: 0; }
     }
+
+    /* Seven tabs on a phone */
+    @media (max-width: 480px) {
+      .drawer.in-popout .tab-btn { font-size: 12px; padding: 12px 2px; min-width: 0; }
+      .drawer.in-popout .tabs { grid-auto-columns: auto; justify-content: space-between; padding: 0 6px; }
+    }
+
+    /* ---- Captures page. Each layout sets its own colors, whatever the panel's look ---- */
+    .drawer .cap {
+      --pad: clamp(16px, 3vw, 44px);
+      --k-ink: var(--c-ink);
+      flex: 1 0 auto; min-width: 0; margin: -14px -16px; padding-bottom: 32px;
+      background: var(--c-bg); color: var(--c-ink); font: 400 16px/1.4 var(--c-font);
+    }
+    .cap :is(h1, h2, h3, p) { margin: 0; font-weight: 400; overflow-wrap: anywhere; }
+    .cap button { font: inherit; color: inherit; border: 0; cursor: pointer; }
+    .cap button:focus-visible, .cap select:focus-visible, .cap [tabindex]:focus-visible { outline: 3px solid var(--c-ink); outline-offset: 2px; }
+    .cap [tabindex]:focus-visible { outline-offset: -3px; }
+    .cap-photo { position: relative; display: block; width: 100%; padding: 0; overflow: hidden; background: var(--c-empty); }
+    .cap-photo canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+    .cap-nophoto { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 8px; text-align: center; font-size: 14px; line-height: 1.2; color: var(--c-sub); }
+    .cap-sub { color: var(--c-sub); }
+    .cap .cap-num.is-none { font: 400 16px/1.4 var(--c-font); letter-spacing: 0; color: var(--c-sub); }
+    .cap-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px 32px; padding: 20px var(--pad) 0; }
+    .cap-heading { min-width: 0; max-width: 100%; }
+    .cap-switches { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; margin-left: auto; }
+    .cap-views, .cap-layouts, .cap-chips { display: flex; flex-wrap: wrap; align-items: flex-start; }
+    .cap-filters { display: flex; flex-wrap: wrap; gap: 10px 32px; padding: 20px var(--pad) 24px; }
+    .cap-btn { min-height: 40px; padding: 0 16px; background: var(--c-chip); }
+    .cap .cap-btn.active { background: var(--c-on); color: var(--c-on-ink); }
+    .cap-layouts .cap-btn { min-height: 32px; padding: 0 12px; font-size: 14px; }
+    .drawer.drawer .cap .cap-select {
+      width: auto; min-height: 40px; max-width: 100%; padding: 0 12px; font: inherit; border: 0; border-radius: var(--c-round); background: var(--c-chip); color: var(--c-ink); color-scheme: inherit; text-overflow: ellipsis; cursor: pointer;
+    }
+    .drawer.drawer .cap .cap-select.active { background: var(--c-on); color: var(--c-on-ink); }
+    .cap-more { display: flex; justify-content: center; padding: 32px var(--pad) 0; }
+    .cap-empty { display: flex; flex-direction: column; align-items: flex-start; gap: 16px; max-width: 30em; padding: 32px var(--pad); font-size: 19px; }
+    .cap-scroll { overflow-x: auto; scrollbar-width: thin; scrollbar-color: var(--c-ink) transparent; }
+    @media (max-width: 700px) {
+      .cap-switches { align-items: flex-start; margin-left: 0; }
+    }
+
+    /* Lookbook: head-to-toe photos edge to edge, and huge serif numbers */
+    .cap-lookbook {
+      color-scheme: light;
+      --c-bg: #ffffff; --c-ink: #111111; --c-sub: #555555; --c-chip: #f0f0f0; --c-on: #111111; --c-on-ink: #ffffff; --c-accent: #1f3fd6; --c-empty: #ececec;
+      --c-round: 0px; --c-font: ${FONT_STACK}; --c-big: "KFR Bodoni", serif;
+    }
+    .cap-lookbook.cap-dark {
+      color-scheme: dark;
+      --c-bg: #101010; --c-ink: #f6f4ef; --c-sub: #b4b1ab; --c-chip: #242424; --c-on: #f6f4ef; --c-on-ink: #111111; --c-accent: #8ea2ff; --c-empty: #1e1e1e;
+    }
+    .cap-lookbook .cap-header { align-items: flex-end; }
+    .cap-lookbook .cap-title { font: 400 clamp(38px, min(14vw, calc(165vw / var(--letters))), 204px)/1.1 var(--c-big); letter-spacing: -0.04em; }
+    .cap-lookbook .cap-note { padding-top: 4px; }
+    .cap-lookbook :is(.cap-views, .cap-layouts) { gap: 0 22px; }
+    .cap-lookbook :is(.cap-views, .cap-layouts) .cap-btn { padding: 0; background: none; color: var(--c-sub); }
+    .cap-lookbook .cap-views .cap-btn { font-weight: 600; font-size: 17px; }
+    .cap-lookbook :is(.cap-views, .cap-layouts) .cap-btn.active { background: none; color: var(--c-ink); box-shadow: inset 0 -2px var(--c-accent); }
+    .cap-lookbook .cap-chips { gap: 4px; }
+    .cap-lookbook .cap-num { font: 400 52px/1 var(--c-big); letter-spacing: -0.04em; }
+    .cap-lookbook :is(h2, h3) { font-weight: 700; font-size: 18px; line-height: 1.2; }
+    .cap-lookbook .is-best .cap-num, .cap-lookbook .left-wins .cap-num:nth-child(3), .cap-lookbook .right-wins .cap-num:nth-child(4) { color: var(--c-accent); }
+    .cap-lookbook .cap-caption { padding: 10px 12px 0 16px; }
+    .cap-lookbook .cap-caption h2 { margin-top: 4px; }
+    .cap-lookbook .cap-sub { margin-top: 6px; }
+    .cap-lead { display: grid; grid-template-columns: repeat(var(--n), minmax(0, 1fr)); gap: 4px; }
+    .cap-lead .cap-photo { height: clamp(330px, 46vw, 680px); }
+    .cap-lookbook .cap-lead .cap-num { font-size: clamp(64px, 9vw, 128px); }
+    .cap-lookbook .cap-lead h2 { font-size: 22px; }
+    .cap-rest { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 32px 4px; margin-top: 52px; }
+    .cap-rest .cap-photo { aspect-ratio: 2 / 3; }
+    .cap-lookbook .cap-sides { display: flex; flex-wrap: wrap; gap: 28px clamp(24px, 5vw, 80px); padding: 28px var(--pad) 36px; }
+    .cap-lookbook .cap-side { flex: 1 1 320px; min-width: 0; display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px 24px; }
+    .cap-lookbook .cap-side-text { flex: 1 1 260px; min-width: 0; }
+    .cap-lookbook .cap-side h2 { font: 400 clamp(40px, 6vw, 88px)/1.05 var(--c-big); letter-spacing: -0.04em; }
+    .drawer.drawer .cap-lookbook .cap-side .cap-select { width: 100%; margin-top: 8px; padding: 0; background: var(--c-bg); border-bottom: 1px solid var(--c-ink); }
+    .cap-lookbook .cap-avg { display: flex; flex-direction: column; }
+    .cap-lookbook .cap-pairs { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 36px clamp(12px, 1.6vw, 24px); padding: 0 var(--pad); }
+    .cap-lookbook .cap-pair h3 { margin-bottom: 8px; font-size: 22px; }
+    .cap-lookbook .cap-two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px; }
+    .cap-lookbook .cap-two .cap-photo { height: clamp(300px, 36vw, 520px); }
+    .cap-lookbook .cap-two .cap-num { padding-top: 6px; font-size: clamp(52px, 5.6vw, 80px); }
+    .cap-lookbook .cap-verdict { margin-top: 6px; font-weight: 700; }
+    .cap-film { display: flex; gap: 4px; scroll-snap-type: x proximity; }
+    .cap-film article { flex: 1 0 210px; max-width: 420px; scroll-snap-align: start; }
+    .cap-film .cap-year { height: 46px; padding-left: 16px; font: 400 34px/1.2 var(--c-big); }
+    .cap-film .cap-photo { height: clamp(360px, 38vw, 560px); }
+    .cap-lookbook .cap-film .cap-num { font-size: 88px; }
+    .cap-lookbook .cap-film .cap-num.is-none, .cap-lookbook .cap-lead .cap-num.is-none, .cap-lookbook .cap-two .cap-num.is-none { font-size: 16px; }
+    @media (max-width: 700px) {
+      .cap-lead { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 28px; }
+      .cap-lead article:last-child:nth-child(odd) { grid-column: 1 / -1; }
+      .cap-rest { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
+    /* Photocards: a binder of cards, and a clothesline */
+    .cap-photocard {
+      color-scheme: light;
+      --c-bg: #bfe0ff; --c-dot: rgba(255, 255, 255, 0.6); --c-ink: #23345f; --c-sub: #4a5b88; --c-chip: #ffffff; --c-paper: #ffffff; --c-on: #23345f; --c-on-ink: #ffffff; --c-empty: #dceafa; --c-pocket: #c5d9f1;
+      --c-round: 20px; --c-font: "KFR Jua", ${FONT_STACK}; --c-big: "KFR Jua", ${FONT_STACK}; --c-pen: "KFR Pen", ${FONT_STACK};
+    }
+    .cap-photocard.cap-dark {
+      color-scheme: dark;
+      --c-bg: #1a2240; --c-dot: rgba(234, 241, 255, 0.09); --c-ink: #eaf1ff; --c-sub: #b9c5e8; --c-chip: #323e6c; --c-paper: #222c50; --c-on: #eaf1ff; --c-on-ink: #1a2240; --c-empty: #151c36; --c-pocket: #3f4c7e;
+    }
+    .drawer .cap-photocard { background: radial-gradient(var(--c-dot) 3px, transparent 4px) 0 0 / 36px 36px var(--c-bg); }
+    .cap-photocard .cap-title { font-size: clamp(34px, min(6vw + 24px, calc(150vw / var(--letters))), 80px); line-height: 1.1; }
+    .cap-photocard :is(.cap-views, .cap-layouts, .cap-chips) { gap: 8px; }
+    .cap-photocard .cap-btn { border-radius: 20px; }
+    .cap-photocard .cap-views .cap-btn.active { background: #c92561; color: #ffffff; }
+    .cap-binder { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 22px 0; margin: 0 var(--pad); padding: clamp(8px, 1.4vw, 20px) 0; border-radius: 30px; background: var(--c-paper); box-shadow: 0 16px 34px rgba(48, 66, 120, 0.22); }
+    .cap-leaf { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 26px clamp(12px, 1.6vw, 24px); align-content: start; padding: clamp(14px, 1.8vw, 26px); }
+    .cap-leaf:nth-child(odd) { border-right: 2px dashed var(--c-pocket); }
+    .cap-leaf p { margin-top: 9px; text-align: center; font-size: 15px; line-height: 1.25; }
+    .cap-pocket { border: 3px dashed var(--c-pocket); border-radius: 14px; aspect-ratio: 5 / 8; }
+    .cap-card { position: relative; padding: 8px 8px 6px; border-radius: 14px; background: #ffffff; color: #23345f; box-shadow: 0 5px 12px rgba(48, 66, 120, 0.26); }
+    .cap-card.foil { background: conic-gradient(from 210deg at 50% 45%, #ffd1ec, #fff6c9, #c4f5e6, #bcdcff, #e3caff, #ffd1ec, #fff6c9, #c4f5e6, #bcdcff, #ffd1ec); }
+    .cap-card .cap-photo { aspect-ratio: 5 / 7; border-radius: 8px; }
+    .cap-pen { font: 400 30px/1 var(--c-pen); text-align: center; overflow-wrap: anywhere; }
+    .cap-card .cap-pen { padding-top: 5px; }
+    .cap-heart { position: absolute; right: -9px; top: -11px; width: 62px; height: 62px; transform: rotate(9deg); color: #ffffff; pointer-events: none; }
+    .cap-heart svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+    .cap-heart path { fill: #d92f6a; }
+    .cap-heart div { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding-bottom: 7%; font-size: 22px; }
+    .cap-photocard .cap-sides { display: flex; flex-wrap: wrap; gap: 16px 24px; padding: 24px var(--pad); }
+    .cap-photocard .cap-side { flex: 1 1 320px; min-width: 0; display: flex; align-items: center; gap: 20px; padding: 18px 24px; border-radius: 24px; background: var(--c-paper); }
+    .cap-photocard .cap-side-text { flex: 1 1 0; min-width: 0; }
+    .cap-photocard .cap-side h2 { font-size: 32px; line-height: 1.1; }
+    .drawer.drawer .cap-photocard .cap-side .cap-select { width: 100%; margin-top: 8px; background: var(--c-empty); }
+    .cap-photocard .cap-avg { display: flex; flex-direction: column; text-align: center; }
+    .cap-photocard .cap-avg .cap-num { font-size: 50px; line-height: 1; }
+    .cap-photocard .cap-pairs { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(460px, 100%), 1fr)); gap: 24px; padding: 0 var(--pad); }
+    .cap-photocard .cap-pair { min-width: 0; padding: 20px 22px 24px; border-radius: 28px; background: color-mix(in srgb, var(--c-paper) 75%, transparent); }
+    .cap-pair-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 4px 16px; }
+    .cap-photocard .cap-pair h3 { font-size: 32px; line-height: 1.1; }
+    .cap-photocard .cap-verdict { padding: 6px 16px; border-radius: 18px; background: var(--c-on); color: var(--c-on-ink); }
+    .cap-photocard .cap-two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: center; gap: clamp(20px, 3vw, 40px); max-width: 440px; margin: 24px auto 0; }
+    .cap-two .cap-card { padding-bottom: 8px; transform: rotate(-3deg); }
+    .cap-two .cap-card:last-child { transform: rotate(3deg); }
+    .right-wins .cap-card:first-child { transform: rotate(-3deg) scale(0.84); }
+    .left-wins .cap-card:last-child { transform: rotate(3deg) scale(0.84); }
+    .cap-pair > .cap-pen { margin-top: 22px; }
+    .cap-clothesline { position: relative; display: flex; gap: 26px; width: max-content; min-width: calc(100% - 2 * var(--pad)); box-sizing: border-box; margin: 0 var(--pad); padding: 44px 0 24px; }
+    .cap-clothesline > svg { position: absolute; left: 0; top: 44px; width: 100%; height: 34px; }
+    .cap-clothesline > svg path { fill: none; stroke: var(--c-ink); stroke-width: 3; vector-effect: non-scaling-stroke; }
+    .cap-clothesline article { position: relative; flex: 1 0 170px; width: 170px; max-width: 260px; text-align: center; }
+    .cap-clothesline .cap-year { position: absolute; top: -44px; left: 0; font-size: 28px; line-height: 1; }
+    .cap-clothesline article > p { margin-top: 20px; }
+    .cap-clothesline article > .cap-pen { margin-top: 8px; font-size: 27px; }
+    .cap-hang { transform: rotate(-2.5deg); transform-origin: 50% 0; }
+    .cap-clothesline article:nth-of-type(even) .cap-hang { transform: rotate(2.5deg); }
+    .cap-peg { position: relative; z-index: 1; width: 16px; height: 46px; margin: 0 auto -20px; border-radius: 5px; background: #ffcf4a; box-shadow: inset -5px 0 #e9ae1c; }
+    @media (max-width: 900px) {
+      .cap-binder { grid-template-columns: minmax(0, 1fr); }
+      .cap-leaf:nth-child(odd) { border-right: 0; }
+      .cap-leaf.is-blank { display: none; }
+    }
+    @media (max-width: 480px) {
+      .cap-leaf { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .cap-pocket { display: none; }
+    }
+
+    /* Music show: a ranking with one big winner, duel bars and a score graph */
+    .cap-musicshow {
+      color-scheme: dark;
+      --c-bg: #1a2ec4; --c-deep: #0e1c86; --c-ink: #ffffff; --c-sub: #d5dcff; --c-chip: #0e1c86; --c-on: #ff2f86; --c-on-ink: #1b0010; --c-gold: #ffe14a; --c-empty: #0e1c86;
+      --c-round: 0px; --c-font: "KFR Barlow", ${FONT_STACK};
+    }
+    .drawer .cap-musicshow { font-weight: 700; font-size: 20px; line-height: 1.25; }
+    .cap-musicshow .cap-num.is-none { font-size: 18px; }
+    .cap-musicshow :is(.cap-title, h2, h3, .cap-num:not(.is-none), .cap-rank) { font-style: italic; font-weight: 900; line-height: 0.95; }
+    .cap-musicshow .cap-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 20px; }
+    .cap-musicshow .cap-title { font-size: clamp(36px, min(6vw + 30px, calc(190vw / var(--letters))), 88px); }
+    .cap-musicshow :is(.cap-views, .cap-layouts, .cap-chips) { gap: 6px; }
+    .cap-musicshow .cap-btn { transform: skewX(-9deg); }
+    .cap-musicshow .cap-btn span { display: block; transform: skewX(9deg); }
+    .cap-musicshow .cap-layouts .cap-btn { font-size: 16px; }
+    .cap-musicshow .cap-views .cap-btn.active, .cap-musicshow .cap-layouts .cap-btn.active { background: var(--c-gold); color: #10175e; }
+    .cap-show { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 24px 0; }
+    .cap-hero { position: sticky; top: 0; flex: 1 1 440px; min-width: 0; height: 700px; overflow: hidden; }
+    .cap-hero .cap-photo { position: absolute; right: 0; top: 0; width: 74%; height: 100%; clip-path: polygon(32.4% 0, 100% 0, 100% 100%, 5.4% 100%); }
+    .cap-hero-edge { position: absolute; inset: 0; background: var(--c-bg); clip-path: polygon(0 91%, 100% 81%, 100% 100%, 0 100%); pointer-events: none; }
+    .cap-hero-edge::after { content: ''; position: absolute; inset: 0; background: var(--c-on); clip-path: polygon(0 91%, 100% 81%, 100% 83%, 0 93%); }
+    .cap-hero-text { position: absolute; left: var(--pad); right: 16px; bottom: 12%; pointer-events: none; font-size: 25px; line-height: 1.1; text-shadow: 0 1px 10px rgba(14, 28, 134, 0.75); }
+    .cap-hero-text p { max-width: 46%; }
+    .cap-musicshow .cap-hero .cap-num { margin: 14px 0 8px -4px; font-size: clamp(130px, 17vw, 250px); letter-spacing: -0.03em; color: var(--c-gold); text-shadow: none; }
+    .cap-first { display: flex; align-items: center; gap: 14px; margin-bottom: 10px; }
+    .cap-first h2 { font-size: 56px; }
+    .cap-flag { padding: 5px 14px; background: var(--c-on); color: var(--c-on-ink); font-size: 30px; font-style: italic; font-weight: 900; transform: skewX(-9deg); text-shadow: none; }
+    .cap-tied { position: absolute; left: var(--pad); bottom: 12px; }
+    .cap-chart { flex: 1 1 440px; min-width: 0; box-sizing: border-box; display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0 var(--pad) 0 clamp(16px, 2vw, 32px); list-style: none; }
+    .cap-chart li { display: grid; grid-template-columns: 38px 88px minmax(0, 1fr); gap: 16px; align-items: center; }
+    .cap-chart .cap-photo { height: 88px; transform: skewX(-9deg); }
+    .cap-rank { font-size: 36px; text-align: right; }
+    .cap-row-text { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
+    .cap-row-text strong { font-size: 27px; line-height: 1; margin-right: 4px; }
+    .cap-chart .cap-num { font-size: 38px; }
+    .cap-bar { display: flex; height: 10px; margin-top: 3px; background: var(--c-deep); transform: skewX(-9deg); }
+    .cap-bar div { background: #ffffff; }
+    .cap-chart .is-best .cap-bar div { background: var(--c-on); }
+    .cap-musicshow .cap-sides { display: flex; flex-wrap: wrap; margin-top: 20px; }
+    .cap-musicshow .cap-side { flex: 1 1 320px; min-width: 0; box-sizing: border-box; display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; padding: 24px var(--pad) 32px; }
+    .cap-musicshow .cap-side.is-right { flex-direction: row-reverse; background: var(--c-on); color: var(--c-on-ink); --c-chip: #ffffff; --c-ink: #1b0010; color-scheme: light; }
+    .cap-musicshow .cap-side.is-left { background: #1525a6; }
+    .cap-musicshow .cap-side-text { flex: 1 1 0; min-width: 0; }
+    .cap-musicshow .is-right .cap-side-text { text-align: right; }
+    .cap-musicshow .cap-side h2 { font-size: clamp(38px, 5.4vw, 80px); }
+    .cap-musicshow .cap-side p { margin: 6px 0 10px; font-size: 26px; line-height: 1.1; }
+    .drawer.drawer .cap-musicshow .cap-side .cap-select { width: 100%; max-width: 420px; }
+    .cap-musicshow .cap-avg { display: flex; flex-direction: column; align-items: center; }
+    .cap-musicshow .cap-avg .cap-num { font-size: clamp(76px, 11vw, 160px); letter-spacing: -0.03em; }
+    .cap-musicshow .is-left .cap-avg .cap-num { color: var(--c-gold); }
+    .cap-musicshow .cap-pairs { display: flex; flex-direction: column; gap: 14px; padding: 28px var(--pad) 0; }
+    .cap-musicshow .cap-pair { display: grid; grid-template-columns: 170px minmax(0, 1fr) minmax(120px, 200px) minmax(0, 1fr) 170px; grid-template-areas: "p b n c q"; gap: 24px; align-items: center; }
+    .cap-musicshow .cap-pair > .cap-photo { grid-area: p; height: 200px; transform: skewX(-5deg); }
+    .cap-musicshow .cap-pair > .cap-photo:last-child { grid-area: q; }
+    .cap-duel-bar { grid-area: b; min-width: 0; text-align: right; }
+    .cap-duel-name + .cap-duel-bar { grid-area: c; text-align: left; }
+    .cap-duel-bar .cap-num { font-size: clamp(42px, 5vw, 72px); }
+    .cap-duel-bar .cap-bar { height: 18px; margin-top: 8px; justify-content: flex-end; }
+    .cap-duel-name + .cap-duel-bar .cap-bar { justify-content: flex-start; }
+    :is(.left-wins, .is-tie) .cap-duel-bar:nth-child(2), :is(.right-wins, .is-tie) .cap-duel-bar:nth-child(4) { --c-win: var(--c-gold); }
+    .cap-duel-bar .cap-num:not(.is-none) { color: var(--c-win, #ffffff); }
+    .cap-duel-bar .cap-bar div { background: var(--c-win, #ffffff); }
+    .cap-duel-name { grid-area: n; min-width: 0; text-align: center; }
+    .cap-duel-name h3 { font-size: clamp(30px, 3.4vw, 46px); }
+    .cap-duel-name p { margin-top: 6px; }
+    .cap-facts { display: flex; flex-wrap: wrap; gap: 8px 48px; padding: 0 var(--pad) 20px; }
+    .cap-facts > div { display: flex; align-items: baseline; gap: 12px; }
+    .cap-facts .cap-num { font-size: 88px; }
+    .cap-facts .is-best .cap-num, .cap-point.is-best .cap-num { color: var(--c-gold); }
+    .cap-graph { position: relative; height: 640px; background: var(--c-deep); }
+    .cap-graph-wrap { min-width: 100%; box-sizing: border-box; }
+    .cap-grid-line { position: absolute; left: 0; right: 0; border-top: 2px solid #2c40d6; }
+    .cap-grid-line span { position: absolute; left: 12px; top: 3px; font-size: 19px; }
+    .cap-graph > svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+    .cap-graph path { fill: none; stroke: var(--c-on); stroke-width: 10; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+    .cap-point { position: absolute; width: 104px; margin-left: -52px; }
+    .cap-point::before { content: ''; position: absolute; left: 50%; top: -9px; width: 18px; height: 18px; margin-left: -9px; background: #ffffff; transform: skewX(-9deg); }
+    .cap-point.is-unrated::before { display: none; }
+    .cap-point .cap-num { position: absolute; left: -10px; right: -10px; top: -74px; font-size: 60px; text-align: center; }
+    .cap-point .cap-num.is-none { top: -8px; }
+    .cap-point .cap-photo { height: 176px; margin-top: 22px; border: 4px solid #ffffff; transform: skewX(-5deg); box-sizing: border-box; }
+    .cap-point.is-best .cap-photo { border-color: var(--c-gold); }
+    .cap-graph-names { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); padding: 16px 0 12px; }
+    .cap-graph-names > div { padding: 0 10px; text-align: center; }
+    .cap-graph-names h2 { font-size: 26px; }
+    @media (max-width: 1000px) {
+      .cap-hero { position: relative; height: 600px; }
+      .cap-musicshow .cap-pair { grid-template-columns: 96px minmax(0, 1fr) minmax(0, 1fr) 96px; grid-template-areas: "p n n q" "p b c q"; gap: 4px 12px; }
+      .cap-musicshow .cap-pair > .cap-photo { height: 150px; }
+    }
   `;
   shadow.appendChild(styleEl);
 
@@ -5563,7 +5940,7 @@
 
   const tabBar = el('div', 'tabs');
   const tabDefs = IN_APP
-    ? [['session', 'Session'], ['sessions', 'History'], ['members', 'Members'], ['library', 'Library'], ['export', 'Export'], ['settings', 'Settings']]
+    ? [['session', 'Session'], ['sessions', 'History'], ['captures', 'Captures'], ['members', 'Members'], ['library', 'Library'], ['export', 'Export'], ['settings', 'Settings']]
     : [['session', 'Session'], ['unsent', 'To send'], ['members', 'Members'], ['settings', 'Settings']];
   const tabButtons = {};
   for (const [id, label] of tabDefs) {
@@ -8203,6 +8580,7 @@
 
   function renderAppTab(token) {
     if (activeTab === 'sessions') renderSessionsTab(token);
+    else if (activeTab === 'captures') renderCapturesTab(token);
     else if (activeTab === 'library') renderLibraryTab(token);
     else if (activeTab === 'export') renderExportTab(token);
     else if (activeTab === 'settings') renderAppSettingsTab(token);
@@ -13082,6 +13460,501 @@
       });
     }
     bodyEl.appendChild(grid);
+  }
+
+  // =========================================================================
+  // App only: the Captures page (top fits, side by side, timelines), in three layouts
+  // =========================================================================
+  const CAPTURE_VIEWS = [['top', 'Top fits'], ['sides', 'Side by side'], ['time', 'Timelines']];
+  const CAPTURE_PAGE = 60; // Fits shown before "Show more". Fills whole pages of the photocard binder.
+  const captureState = { view: 'top', tag: null, groupId: '', limit: CAPTURE_PAGE, left: '', right: '', person: '' };
+
+  // Like el(), with children. Empty ones are left out.
+  function elWith(tag, className, ...children) {
+    const node = el(tag, className);
+    node.append(...children.flat().filter((c) => c !== null && c !== undefined && c !== ''));
+    return node;
+  }
+
+  function capturesLayoutName() {
+    if (settings.capturesLayout !== 'auto') return settings.capturesLayout;
+    return panelLookName() === 'classic' ? 'lookbook' : panelLookName();
+  }
+
+  // --- Photos: drawn from the full picture, at the size they are shown, once they are near the screen ---
+  let capturePhotos = null; // The page's observers, replaced on every visit
+
+  function startCapturePhotos() {
+    if (capturePhotos) capturePhotos.stop();
+    const fits = new Map(); // canvas -> fit
+    const waiting = [];
+    let busy = 0;
+
+    const paint = async (canvas) => {
+      const frame = await SessionStore.getFrame(fits.get(canvas).frameId);
+      if (!frame || !(frame.blob instanceof Blob)) throw new Error('missing');
+      const picture = await createImageBitmap(frame.blob);
+      const w = canvas.clientWidth;
+      const height = canvas.clientHeight;
+      if (w && height) {
+        const scale = window.devicePixelRatio || 1;
+        const r = sourceRect(picture.width, picture.height, w / height, fits.get(canvas).crop);
+        canvas.width = Math.round(w * scale);
+        canvas.height = Math.round(height * scale);
+        const ctx = canvas.getContext('2d');
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(picture, r.sx, r.sy, r.sw, r.sh, 0, 0, canvas.width, canvas.height);
+        canvas.dataset.drawn = `${w}x${height}`;
+      }
+      picture.close();
+    };
+    const next = () => {
+      while (busy < 3 && waiting.length) {
+        const canvas = waiting.shift();
+        if (!canvas.isConnected) continue;
+        busy++;
+        paint(canvas)
+          .catch(() => canvas.replaceWith(el('span', 'cap-nophoto', 'Photo can’t be shown')))
+          .finally(() => {
+            busy--;
+            next();
+          });
+      }
+    };
+    const near = new IntersectionObserver((entries) => {
+      for (const { target, isIntersecting } of entries) {
+        if (!isIntersecting) continue;
+        near.unobserve(target);
+        waiting.push(target);
+      }
+      next();
+    }, { root: bodyEl, rootMargin: '600px' });
+    // A window that changes size needs its photos cut again
+    let resizeTimer = null;
+    const resized = new ResizeObserver(() => {
+      if (resizeTimer !== null) cancelTimer(resizeTimer);
+      resizeTimer = trackTimeout(() => {
+        for (const canvas of fits.keys()) {
+          const { drawn } = canvas.dataset;
+          if (drawn && drawn !== `${canvas.clientWidth}x${canvas.clientHeight}`) near.observe(canvas);
+        }
+      }, 200);
+    });
+    resized.observe(bodyEl);
+
+    capturePhotos = {
+      add(canvas, fit) {
+        fits.set(canvas, fit);
+        near.observe(canvas);
+      },
+      clear() {
+        near.disconnect();
+        fits.clear();
+        waiting.length = 0;
+      },
+      stop() {
+        this.clear();
+        resized.disconnect();
+      },
+    };
+  }
+
+  // A photo that opens its session
+  function capPhoto(fit, className) {
+    if (!fit || !fit.frameId) return elWith('div', `cap-photo ${className}`, el('span', 'cap-nophoto', fit ? 'No photo' : 'Not on this stage'));
+    const canvas = document.createElement('canvas');
+    const btn = elWith('button', `cap-photo ${className}`, canvas);
+    btn.type = 'button';
+    btn.title = 'Open this session';
+    btn.setAttribute('aria-label', `${[fit.name, fit.song, fit.show].filter(Boolean).join(', ')}. Open this session`);
+    btn.addEventListener('click', () => openSavedSession(fit.id));
+    capturePhotos.add(canvas, fit);
+    return btn;
+  }
+
+  function capScore(fit, className) {
+    if (!fit) return el('div', `${className} is-none`, '');
+    if (fit.score === null) return el('div', `${className} is-none`, 'Not rated');
+    return el('div', className, formatRatingDisplay(fit.score, settings.ratingMode));
+  }
+
+  function capAverage(average) {
+    return average === null ? '–' : formatRatingDisplay(average, settings.ratingMode);
+  }
+
+  const joinText = (...parts) => parts.filter(Boolean).join(', ');
+
+  // --- Shared controls ---
+  function capButton(key, label, active, onClick) {
+    const b = el('button', `cap-btn ${active ? 'active' : ''}`);
+    b.type = 'button';
+    b.dataset.key = key;
+    b.setAttribute('aria-pressed', String(active));
+    b.appendChild(el('span', '', label));
+    b.addEventListener('click', onClick);
+    return b;
+  }
+
+  function capSelect(key, label, options, value, onPick) {
+    const select = el('select', 'cap-select');
+    select.dataset.key = key;
+    select.setAttribute('aria-label', label);
+    for (const [v, text] of options) select.appendChild(new Option(text, v));
+    select.value = value;
+    select.addEventListener('change', () => onPick(select.value));
+    return select;
+  }
+
+  // Buttons for a few choices, a menu for many
+  function capChoices(key, label, options, value, most, onPick) {
+    if (options.length > most) return elWith('div', 'cap-chips', capSelect(key, label, options, value, onPick));
+    const row = elWith('div', 'cap-chips', options.map(([v, text]) => capButton(`${key}:${v}`, text, v === value, () => onPick(v))));
+    row.setAttribute('role', 'group');
+    row.setAttribute('aria-label', label);
+    return row;
+  }
+
+  // Big lettering shrinks for long names. Korean letters are about twice as wide.
+  function capTitle(text) {
+    const title = el('h1', 'cap-title', text);
+    const width = [...text].reduce((n, ch) => n + (ch.charCodeAt(0) > 0x2e7f ? 2 : 1), 0);
+    title.style.setProperty('--letters', String(Math.max(6, width)));
+    return title;
+  }
+
+  function capHeader(title, note, redraw) {
+    const views = elWith('nav', 'cap-views', CAPTURE_VIEWS.map(([id, label]) => {
+      const active = captureState.view === id;
+      const b = capButton(`view:${id}`, label, active, () => {
+        captureState.view = id;
+        redraw();
+      });
+      b.removeAttribute('aria-pressed');
+      if (active) b.setAttribute('aria-current', 'page');
+      return b;
+    }));
+    views.setAttribute('aria-label', 'Views');
+    const layouts = elWith('div', 'cap-layouts', SETTING_OPTIONS.capturesLayout.slice(1).map(([id, label]) =>
+      capButton(`layout:${id}`, label, capturesLayoutName() === id, () => {
+        patchSettings({ capturesLayout: id });
+        redraw();
+      })));
+    layouts.setAttribute('role', 'group');
+    layouts.setAttribute('aria-label', 'Layout');
+    return elWith('header', 'cap-header', elWith('div', 'cap-heading', capTitle(title), note && el('p', 'cap-note', note)), elWith('div', 'cap-switches', views, layouts));
+  }
+
+  function capEmpty(text) {
+    const b = el('button', 'cap-btn active');
+    b.type = 'button';
+    b.appendChild(el('span', '', 'Go to History'));
+    b.addEventListener('click', () => {
+      activeTab = 'sessions';
+      renderActiveTab();
+    });
+    return elWith('div', 'cap-empty', el('p', '', text), b);
+  }
+
+  // A card with a white or foil edge and the score in a heart
+  function photocard(fit, caption) {
+    const foil = fit && fit.score !== null && scoreToTier(fit.score) === 'S';
+    const card = elWith('div', `cap-card ${foil ? 'foil' : ''}`, capPhoto(fit, ''), caption && el('div', 'cap-pen', caption));
+    if (fit && fit.score !== null) card.appendChild(elWith('div', 'cap-heart', heartShape(), capScore(fit, '')));
+    return card;
+  }
+
+  // --- Top fits ---
+  // Buttons for the most used tags, and a menu for the rest
+  function tagPicker(tags, tag, onPick) {
+    const first = tags.length > 8 ? tags.slice(0, 6) : tags;
+    const row = capChoices('tag', 'Tag', [...first.map((t) => [t, t]), ['', 'All']], tag, 9, onPick);
+    const rest = tags.slice(first.length).sort((a, b) => a.localeCompare(b));
+    if (rest.length) {
+      const select = capSelect('more-tags', 'More tags', [['', 'More tags'], ...rest.map((t) => [t, t])], rest.includes(tag) ? tag : '', (t) => t && onPick(t));
+      select.classList.toggle('active', rest.includes(tag));
+      row.appendChild(select);
+    }
+    return row;
+  }
+
+  function drawTopFits(stages, redraw) {
+    const fits = stages.flatMap((s) => s.fits).filter((f) => f.frameId && f.score !== null);
+    if (!fits.length) return [capHeader('Top fits', '', redraw), capEmpty('Your best outfits show up here once a photo has a score.')];
+
+    const tags = fitTags(fits);
+    if (captureState.tag === null || !['', ...tags].includes(captureState.tag)) captureState.tag = tags[0] === 'Cute fit' ? 'Cute fit' : '';
+    const groups = new Map(fits.map((f) => [f.groupId, f.group || 'No group']));
+    if (!groups.has(captureState.groupId)) captureState.groupId = '';
+    const { tag, groupId } = captureState;
+    const pick = (key) => (value) => {
+      captureState[key] = value;
+      captureState.limit = CAPTURE_PAGE;
+      redraw();
+    };
+
+    const ranked = rankFits(fits, { tag, groupId });
+    const shown = ranked.slice(0, captureState.limit);
+    const title = !tag ? 'All fits' : / fit$/i.test(tag) ? `${tag}s` : tag;
+    const filters = elWith('div', 'cap-filters',
+      tags.length ? tagPicker(tags, tag, pick('tag')) : null,
+      groups.size > 1 ? capChoices('group', 'Group', [['', 'All groups'], ...[...groups].sort((a, b) => a[1].localeCompare(b[1]))], groupId, 5, pick('groupId')) : null);
+    const out = [capHeader(title, `${plural(ranked.length, 'outfit')}, highest score first`, redraw), filters];
+    if (!ranked.length) return [...out, elWith('div', 'cap-empty', el('p', '', 'No outfit from this group has this tag.'))];
+    out.push({ lookbook: topLookbook, photocard: topPhotocards, musicshow: topMusicShow }[capturesLayoutName()](shown));
+    if (ranked.length > shown.length) {
+      out.push(elWith('div', 'cap-more', capButton('more', `Show more (${ranked.length - shown.length} left)`, false, () => {
+        captureState.limit += CAPTURE_PAGE;
+        redraw();
+      })));
+    }
+    return out;
+  }
+
+  function topLookbook(fits) {
+    const tile = (f, big) => elWith('article', `cap-strip ${f.rank === 1 ? 'is-best' : ''}`,
+      capPhoto(f, ''),
+      elWith('div', 'cap-caption',
+        capScore(f, 'cap-num'),
+        el('h2', '', f.name),
+        el('p', '', big ? joinText(f.group, f.song, f.show) : joinText(f.song, f.show)),
+        big && f.line ? el('p', 'cap-sub', f.line) : null));
+    const lead = fits.slice(0, 4);
+    const strips = elWith('div', 'cap-lead', lead.map((f) => tile(f, true)));
+    strips.style.setProperty('--n', String(lead.length));
+    return elWith('div', '', strips, fits.length > 4 ? elWith('div', 'cap-rest', fits.slice(4).map((f) => tile(f, false))) : null);
+  }
+
+  // An open binder: two pages of six pockets each
+  function topPhotocards(fits) {
+    const pages = Array.from({ length: Math.ceil(fits.length / 12) * 2 }, (_, i) => fits.slice(i * 6, i * 6 + 6));
+    return elWith('div', 'cap-binder', pages.map((cards) => elWith('div', `cap-leaf ${cards.length ? '' : 'is-blank'}`,
+      cards.map((f) => elWith('article', '', photocard(f, f.name), elWith('p', '', f.song, f.show ? [el('br'), f.show] : []))),
+      Array.from({ length: 6 - cards.length }, () => el('div', 'cap-pocket')))));
+  }
+
+  function topMusicShow(fits) {
+    const [top, ...rest] = fits;
+    const tied = rest.filter((f) => f.rank === 1).length;
+    const hero = elWith('section', 'cap-hero',
+      capPhoto(top, ''),
+      elWith('div', 'cap-hero-edge'),
+      elWith('div', 'cap-hero-text',
+        elWith('p', '', top.show, top.show && top.when ? el('br') : null, top.when),
+        capScore(top, 'cap-num'),
+        elWith('div', 'cap-first', elWith('span', 'cap-flag', el('span', '', '1st')), el('h2', '', top.name)),
+        elWith('p', '', top.group, top.group ? el('br') : null, top.song)),
+      tied ? el('p', 'cap-tied', `Tied with ${plural(tied, 'other')}, newest first`) : null);
+    const chart = elWith('ol', 'cap-chart', rest.map((f) => {
+      const bar = el('div', '');
+      bar.style.width = `${f.score * 10}%`;
+      return elWith('li', f.rank === 1 ? 'is-best' : '',
+        el('span', 'cap-rank', String(f.rank)),
+        capPhoto(f, ''),
+        elWith('div', 'cap-row',
+          elWith('div', 'cap-row-text', elWith('span', '', el('strong', '', f.name), ` ${joinText(f.song, f.show)}`), capScore(f, 'cap-num')),
+          elWith('div', 'cap-bar', bar)));
+    }));
+    return elWith('div', 'cap-show', hero, rest.length ? chart : null);
+  }
+
+  // --- Side by side ---
+  function drawSideBySide(stages, redraw) {
+    const usable = stages.filter((s) => s.fits.length);
+    if (usable.length < 2) {
+      return [capHeader('Side by side', '', redraw), capEmpty(usable.length
+        ? 'You have one stage so far. With a second one you can compare them member by member here.'
+        : 'Once two stages have photos, you can compare them member by member here.')];
+    }
+    const byId = (id) => usable.find((s) => s.id === id);
+    if (!byId(captureState.right)) captureState.right = usable[0].id;
+    if (!byId(captureState.left) || captureState.left === captureState.right) {
+      const others = usable.filter((s) => s.id !== captureState.right);
+      captureState.left = (others.find((s) => s.groupId === byId(captureState.right).groupId) || others[0]).id;
+    }
+    const a = byId(captureState.left);
+    const b = byId(captureState.right);
+    const options = usable.map((s) => [s.id, joinText(s.group, s.song, s.show, s.when)]);
+    const side = (key, label, stage) => elWith('div', `cap-side is-${key}`,
+      elWith('div', 'cap-side-text',
+        el('h2', '', stage.show || stage.song),
+        stage.show ? el('p', '', stage.song) : null,
+        capSelect(key, label, options, stage.id, (id) => {
+          // Picking the other side's stage swaps the two
+          const other = key === 'left' ? 'right' : 'left';
+          if (captureState[other] === id) captureState[other] = captureState[key];
+          captureState[key] = id;
+          redraw();
+        })),
+      elWith('div', 'cap-avg', el('span', 'cap-num', capAverage(stage.average)), el('span', '', 'Average')));
+
+    // What sets the two stages apart, for "+1.5 on Inkigayo"
+    const label = ['show', 'song', 'when'].find((k) => a[k] && b[k] && a[k] !== b[k]);
+    const verdictOf = ({ diff }) => {
+      if (diff === null) return '';
+      if (diff === 0) return 'Same score';
+      const where = label ? `on ${(diff > 0 ? b : a)[label]}` : `on the ${diff > 0 ? 'right' : 'left'}`;
+      return settings.ratingMode === 'tier' ? `Better ${where}` : `+${Math.abs(diff).toFixed(1)} ${where}`;
+    };
+    const layout = capturesLayoutName();
+    const pairs = pairStages(a, b).map((p) => {
+      const verdict = verdictOf(p);
+      const line = p.diff > 0 ? p.b.line : (p.a || p.b).line;
+      const cls = p.diff === null ? '' : p.diff > 0 ? 'right-wins' : p.diff < 0 ? 'left-wins' : 'is-tie';
+      if (layout === 'photocard') {
+        return elWith('article', `cap-pair ${cls}`,
+          elWith('div', 'cap-pair-head', el('h3', '', p.name), verdict && el('span', 'cap-verdict', verdict)),
+          elWith('div', 'cap-two', photocard(p.a), photocard(p.b)),
+          line && el('p', 'cap-pen', line));
+      }
+      if (layout === 'musicshow') {
+        const bar = (fit) => {
+          const fill = el('div', '');
+          fill.style.width = `${(fit && fit.score ? fit.score : 0) * 10}%`;
+          return elWith('div', 'cap-duel-bar', capScore(fit, 'cap-num'), elWith('div', 'cap-bar', fill));
+        };
+        return elWith('article', `cap-pair ${cls}`,
+          capPhoto(p.a, ''), bar(p.a),
+          elWith('div', 'cap-duel-name', el('h3', '', p.name), verdict && el('p', '', verdict)),
+          bar(p.b), capPhoto(p.b, ''));
+      }
+      return elWith('article', `cap-pair ${cls}`,
+        el('h3', '', p.name),
+        elWith('div', 'cap-two', capPhoto(p.a, ''), capPhoto(p.b, ''), capScore(p.a, 'cap-num'), capScore(p.b, 'cap-num')),
+        verdict && el('p', 'cap-verdict', verdict),
+        line && el('p', 'cap-sub', line));
+    });
+    return [
+      capHeader('Side by side', '', redraw),
+      elWith('div', 'cap-sides', side('left', 'Left stage', a), side('right', 'Right stage', b)),
+      elWith('div', 'cap-pairs', pairs),
+    ];
+  }
+
+  // --- Timelines ---
+  function drawTimelines(stages, redraw) {
+    const fits = stages.flatMap((s) => s.fits).filter((f) => f.frameId);
+    if (!fits.length) return [capHeader('Timelines', '', redraw), capEmpty('Once a member has photos, their outfits line up here by date.')];
+
+    const people = timelinePeople(fits);
+    const person = people.find((p) => p.key === captureState.person) || people[0];
+    captureState.person = person.key;
+    // Two groups can each have a member with the same name
+    const labelOf = (p) => (people.some((x) => x !== p && x.name === p.name) ? `${p.name} (${p.group || 'No group'})` : p.name);
+    const items = memberTimeline(fits, person.key);
+    const { average, maxScore } = computeSessionRatings(items);
+    const picker = people.length > 1
+      ? elWith('div', 'cap-filters', capChoices('person', 'Member', people.map((p) => [p.key, labelOf(p)]), person.key, 12, (key) => {
+        captureState.person = key;
+        redraw();
+      }))
+      : null;
+    const note = joinText(person.group, plural(items.length, 'stage'), average === null ? '' : `average ${capAverage(average)}`);
+    const draw = { lookbook: timeLookbook, photocard: timePhotocards, musicshow: timeMusicShow }[capturesLayoutName()];
+    const line = draw(items, average, maxScore);
+    const scroller = line.querySelector('.cap-scroll') || line;
+    scroller.tabIndex = 0;
+    scroller.setAttribute('role', 'region');
+    scroller.setAttribute('aria-label', 'Outfits in date order');
+    return [capHeader(person.name, note, redraw), picker, line].filter(Boolean);
+  }
+
+  function timeLookbook(items) {
+    return elWith('div', 'cap-scroll cap-film', items.map((f) => elWith('article', `cap-strip ${f.best ? 'is-best' : ''}`,
+      el('div', 'cap-year', f.year),
+      capPhoto(f, ''),
+      elWith('div', 'cap-caption',
+        capScore(f, 'cap-num'),
+        el('h2', '', f.song),
+        el('p', '', joinText(f.show, f.when)),
+        f.line ? el('p', 'cap-sub', f.line) : null))));
+  }
+
+  // Cards pegged to a clothesline that sags in the middle
+  function timePhotocards(items) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 100 20');
+    svg.setAttribute('preserveAspectRatio', 'none');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', 'M0 2Q50 22 100 2');
+    svg.appendChild(path);
+    return elWith('div', 'cap-scroll', elWith('div', 'cap-clothesline', svg, items.map((f, i) => {
+      const x = (i + 0.5) / items.length;
+      const item = elWith('article', '',
+        el('div', 'cap-year', f.year),
+        elWith('div', 'cap-hang', el('div', 'cap-peg'), photocard(f, f.song)),
+        elWith('p', '', f.show, f.show && f.when ? el('br') : null, f.when),
+        f.line ? el('p', 'cap-pen', f.line) : null);
+      item.style.paddingTop = `${Math.round(68 * x * (1 - x))}px`;
+      return item;
+    })));
+  }
+
+  // Scores as a line, with the photo under each point
+  function timeMusicShow(items, average, maxScore) {
+    const lines = scoreGridLines(items.map((f) => f.score).filter((s) => s !== null));
+    const low = lines[lines.length - 1];
+    const yOf = (score) => 16 + ((10 - score) / (10 - low)) * 40;
+    const xOf = (i) => ((i + 0.5) / items.length) * 100;
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 100 100');
+    svg.setAttribute('preserveAspectRatio', 'none');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    const points = items.map((f, i) => (f.score === null ? '' : `${xOf(i)} ${yOf(f.score)}`)).filter(Boolean);
+    path.setAttribute('d', points.length ? `M${points.join('L')}` : '');
+    svg.appendChild(path);
+    const graph = elWith('div', 'cap-graph',
+      lines.map((v) => {
+        const row = elWith('div', 'cap-grid-line', settings.ratingMode === 'tier' ? null : el('span', '', String(v)));
+        row.style.top = `${yOf(v)}%`;
+        return row;
+      }),
+      svg,
+      items.map((f, i) => {
+        const point = elWith('div', `cap-point ${f.best ? 'is-best' : ''} ${f.score === null ? 'is-unrated' : ''}`, capScore(f, 'cap-num'), capPhoto(f, ''));
+        point.style.left = `${xOf(i)}%`;
+        point.style.top = `${yOf(f.score === null ? low : f.score)}%`;
+        return point;
+      }));
+    const names = elWith('div', 'cap-graph-names', items.map((f) => elWith('div', '', el('h2', '', f.song), f.show && el('div', '', f.show), f.when && el('div', '', f.when))));
+    const inner = elWith('div', 'cap-graph-wrap', graph, names);
+    inner.style.minWidth = `max(100%, ${items.length * 144}px)`;
+    const facts = average === null ? null : elWith('div', 'cap-facts',
+      elWith('div', 'is-best', el('span', 'cap-num', formatRatingDisplay(maxScore, settings.ratingMode)), 'Best score'),
+      elWith('div', '', el('span', 'cap-num', capAverage(average)), 'Average'));
+    return elWith('div', '', facts, elWith('div', 'cap-scroll', inner));
+  }
+
+  // --- The tab ---
+  function renderCapturesTab(token) {
+    startCapturePhotos();
+    const root = el('div', 'cap');
+    root.appendChild(el('p', 'cap-empty', 'Loading…'));
+    bodyEl.appendChild(root);
+    loadLookFonts(window);
+
+    SessionStore.listSessions().then((all) => {
+      if (token !== renderToken) return;
+      const saved = all.filter((s) => !isUntouchedSession(s));
+      if (!saved.length) {
+        root.replaceWith(renderWelcome());
+        return;
+      }
+      const groupNames = Object.fromEntries(rosters.map((r) => [r.id, r.name]));
+      const stages = linkSessionNames(saved, rosters).map((s) => toStage(s, groupNames)).sort(compareStageDates);
+      const redraw = () => {
+        const focused = shadow.activeElement && shadow.activeElement.dataset.key;
+        capturePhotos.clear();
+        root.className = `cap cap-${capturesLayoutName()} view-${captureState.view} ${settings.panelLook.endsWith('-dark') ? 'cap-dark' : ''}`;
+        root.replaceChildren(...{ top: drawTopFits, sides: drawSideBySide, time: drawTimelines }[captureState.view](stages, redraw));
+        const again = focused && [...root.querySelectorAll('[data-key]')].find((x) => x.dataset.key === focused);
+        if (again) again.focus({ preventScroll: true });
+      };
+      redraw();
+    }).catch((err) => {
+      if (token === renderToken) root.replaceChildren(el('p', 'cap-empty', `Error: ${err.message}`));
+    });
   }
 
   // =========================================================================
