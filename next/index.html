@@ -2,21 +2,19 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Fit Rater</title>
+<meta name="description" content="Rates and makes cards from photos captured with the K-Pop Fit Rater userscript. Everything stays in your browser.">
+<meta name="theme-color" content="#161616">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<style>
+@font-face { font-family: Geist; src: url(geist.woff2) format("woff2"); font-weight: 100 900; font-display: swap; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: #161616; }
+</style>
 </head>
 <body>
-<p><a href="../">Open Fit Rater</a></p>
-<script>
-// The test copy was here. This removes its offline files and opens the app.
-(async () => {
-  try {
-    const mine = await navigator.serviceWorker.getRegistration('./');
-    if (mine && mine.scope.endsWith('/next/')) await mine.unregister();
-    await caches.delete('fit-rater-app-test');
-  } finally {
-    location.replace('../');
-  }
-})();
-</script>
+<script src="storage.js"></script>
+<script src="app.js"></script>
 </body>
 </html>
