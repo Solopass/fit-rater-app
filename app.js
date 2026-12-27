@@ -5,7 +5,7 @@
   // =========================================================================
   // 1. Config & Seed Data (Pure)
   // =========================================================================
-  const SCRIPT_VERSION = '3.1.0'; // Shown in the panel; keep in step with @version
+  const SCRIPT_VERSION = '4.0.0'; // Shown in the panel; keep in step with @version
   const IN_APP = true; // The Fit Rater app is built from this file, with this set to true
   const SCHEMA_VERSION = 1;
   const DB_NAME = 'kpop-fit-rater';
@@ -890,6 +890,7 @@
     if (!Array.isArray(s.staging)) s.staging = [];
     if (!s.createdAt) s.createdAt = Date.now();
     if (!s.updatedAt) s.updatedAt = s.createdAt;
+    if (IN_APP) tidyPictures(s);
     return s;
   }
 
@@ -1070,15 +1071,7 @@
   function findOrphanFrameIds(sessions, allFrameIds, protectedFrameIds) {
     const referenced = new Set(protectedFrameIds || []);
     for (const s of sessions) {
-      for (const m of activeSessionMembers(s)) {
-        if (m && m.frameId) referenced.add(m.frameId);
-        if (m && m.originalFrameId) referenced.add(m.originalFrameId);
-      }
-      if (Array.isArray(s.staging)) {
-        for (const item of s.staging) {
-          if (item && item.frameId) referenced.add(item.frameId);
-        }
-      }
+      for (const id of sessionFrameIds(s)) referenced.add(id);
     }
     return allFrameIds.filter((id) => !referenced.has(id));
   }
@@ -1100,7 +1093,9 @@
     const info = frame.info || {};
     const meta = (session && session.meta) || {};
     const activeMembers = activeSessionMembers(session);
-    const member = activeMembers.find((m) => m && m.frameId === frame.id) || null;
+    // The app can give a member several pictures, and has piles for the group and for skipped ones
+    const sorted = ((session && session.sorted) || []).find((x) => x && x.frameId === frame.id);
+    const member = (sorted ? session.members[sorted.to] : activeMembers.find((m) => m && m.frameId === frame.id)) || null;
     const staged = Boolean(session && Array.isArray(session.staging) && session.staging.some((x) => x && x.frameId === frame.id));
     const rated = member || info;
     const score = typeof rated.score === 'number' ? rated.score : null;
@@ -1121,14 +1116,14 @@
       song: meta.song || info.song || '',
       show: meta.show || info.show || '',
       date: meta.date || info.date || '',
-      member: (member && member.name) || info.member || '',
-      place: member ? 'member' : staged ? 'staging' : 'library',
+      member: (member && member.name) || (sorted && sorted.to === 'group' ? 'Group' : info.member) || '',
+      place: member ? 'member' : sorted ? sorted.to : staged ? 'staging' : 'library',
       score,
       tier: score === null ? '' : scoreToTier(score),
       tags: renameTags(rated.tags),
       note: rated.note || '',
       favorite: Boolean(rated.favorite),
-      crop: rated.crop ? { ...rated.crop } : null,
+      crop: sorted ? ((session.crops || {})[frame.id] || null) : rated.crop ? { ...rated.crop } : null,
     };
   }
 
@@ -1225,9 +1220,10 @@
     'schemaVersion', 'poppedOut', 'popoutPlace', 'keepAllCaptures', 'autoDeleteSessions', 'maxSessions', 'autoDownload', 'autoSend',
   ];
 
-  // Every picture a session refers to
+  // Every picture a session refers to, with the ones the app added
   function sessionFrameIds(s) {
-    const ids = [];
+    const ids = Object.values((s && s.originals) || {});
+    for (const x of (s && s.sorted) || []) if (x) ids.push(x.frameId);
     for (const m of Object.values((s && s.members) || {})) if (m) ids.push(m.frameId, m.originalFrameId);
     for (const item of (s && s.staging) || []) if (item) ids.push(item.frameId);
     return [...new Set(ids.filter(Boolean))];
@@ -1285,6 +1281,20 @@
       ['own', 'Original'],
       ['photo', 'From the top photo'],
     ],
+    // How several pictures of one member share their box, and how many there are
+    cardArrange: [
+      ['side', 'Side by side'],
+      ['main', 'Main and small'],
+      ['film', 'Film strip'],
+      ['one', 'One'],
+    ],
+    cardPictures: [
+      [3, '3'],
+      [1, '1'],
+      [2, '2'],
+      [4, '4'],
+      [5, '5'],
+    ],
     cardColumns: [
       [0, 'Automatic'],
       [1, '1 column'],
@@ -1302,11 +1312,14 @@
   });
 
   // The part of a setup that belongs to the card. Export presets save and apply only these.
-  const CARD_SETUP_KEYS = ['cardLayout', 'cardAspect', 'cardTheme', 'photoSize', 'lookColors', 'customThemeBg', 'customThemeAccent', 'cardColumns', 'cardAccentFrame', 'cardWatermark', 'showVideoUrlOnCard', 'showRankStrip', 'showAverage', 'showMvp', 'showScores', 'showNotesOnCard', 'includeMissing'];
+  const CARD_SETUP_KEYS = ['cardLayout', 'cardAspect', 'cardStory', 'cardGroup', 'cardEach', 'cardArrange', 'cardPictures', 'cardTheme', 'photoSize', 'lookColors', 'customThemeBg', 'customThemeAccent', 'cardColumns', 'cardAccentFrame', 'cardWatermark', 'showVideoUrlOnCard', 'showRankStrip', 'showAverage', 'showMvp', 'showScores', 'showNotesOnCard', 'includeMissing'];
   SETUP_KEYS.push(...CARD_SETUP_KEYS);
 
   Object.assign(DEFAULT_SETTINGS, {
     cardAspect: '4:5',
+    cardStory: false, // 9:16, apart from cardAspect because older versions only know two shapes
+    cardGroup: false, // The group picture under the title
+    cardEach: false, // One card per member
     ratingMode: 'score', // 'score' | 'tier'
     includeMissing: true,
     showNotesOnCard: true,
@@ -1324,7 +1337,7 @@
     customThemeBg: '#0f0f14',
     customThemeAccent: '#8b5cf6',
     tags: null, // null = DEFAULT_TAGS
-    ...Object.fromEntries(['cardTheme', 'photoSize', 'lookColors', 'cardColumns', 'capturesLayout'].map((key) => [key, SETTING_OPTIONS[key][0][0]])),
+    ...Object.fromEntries(['cardTheme', 'photoSize', 'lookColors', 'cardArrange', 'cardPictures', 'cardColumns', 'capturesLayout'].map((key) => [key, SETTING_OPTIONS[key][0][0]])),
   });
   DEFAULT_SETTINGS.hotkeys.rate = { code: 'KeyR', alt: true, shift: true, ctrl: false, enabled: true };
 
@@ -1343,7 +1356,7 @@
     } else {
       out.tags = null;
     }
-    for (const key of ['showAverage', 'showMvp', 'showScores', 'showRankStrip', 'cardWatermark', 'showVideoUrlOnCard']) out[key] = Boolean(out[key]);
+    for (const key of ['cardStory', 'cardGroup', 'cardEach', 'showAverage', 'showMvp', 'showScores', 'showRankStrip', 'cardWatermark', 'showVideoUrlOnCard']) out[key] = Boolean(out[key]);
     out.cardFooter = typeof out.cardFooter === 'string' ? out.cardFooter.slice(0, 80) : '';
     out.cardEraBadge = normalizeEraBadge(out.cardEraBadge);
     out.cardAccentFrame = normalizeAccentFrame(out.cardAccentFrame);
@@ -1382,10 +1395,14 @@
     light: { bg: ['#ffffff', '#f4f2fa', '#ebe8f5'], text: '#18181b', sub: '#52525b', accent: '#7c3aed', pill: '#ede9fe', mvp: '#b45309', line: 'rgba(0,0,0,0.1)', empty: '#d4d4d8', isLight: true },
   };
 
-  // Export card layouts, as [value, label]
+  function cardShape(settings) {
+    return settings.cardStory ? '9:16' : settings.cardAspect;
+  }
+
+  // Card layouts, as [value, label]
   const CARD_LAYOUTS = [
-    ['grid', 'Grid Card'],
-    ['tierlist', 'Tier List'],
+    ['grid', 'Classic grid'],
+    ['tierlist', 'Tier list'],
     ['lookbook', 'Lookbook'],
     ['photocard', 'Photocards'],
     ['musicshow', 'Music show'],
@@ -1413,28 +1430,20 @@
       headerH: 120,
       footerH: 60,
     },
+    '9:16': {
+      id: '9:16',
+      width: 1080,
+      height: 1920,
+      margin: 24,
+      gap: 16,
+      headerH: 160,
+      footerH: 60,
+    },
   };
 
-  // Keys for the first 14 tags while rating. They skip S, A, B, C and D, which set tiers.
-  const RATE_TAG_KEYS = ['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', 'F', 'G', 'H', 'J'];
-
-  // What one key press does while rating, or null if the key isn't used there
-  function rateKeyAction(code) {
-    const digit = /^(?:Digit|Numpad)([0-9])$/.exec(code);
-    if (digit) return { type: 'score', value: Number(digit[1]) || 10 };
-    if (code === 'Period' || code === 'NumpadDecimal') return { type: 'half' };
-    if (code === 'Backspace' || code === 'Delete') return { type: 'clear' };
-    if (code === 'ArrowLeft' || code === 'ArrowUp') return { type: 'move', by: -1 };
-    if (code === 'ArrowRight' || code === 'ArrowDown' || code === 'Enter') return { type: 'move', by: 1 };
-    if (code === 'KeyN') return { type: 'note' };
-    if (code === 'KeyL') return { type: 'favorite' };
-    if (code === 'Escape') return { type: 'exit' };
-    const letter = /^Key([A-Z])$/.exec(code);
-    if (!letter) return null;
-    if ('SABCD'.includes(letter[1])) return { type: 'tier', value: letter[1] };
-    const tag = RATE_TAG_KEYS.indexOf(letter[1]);
-    return tag === -1 ? null : { type: 'tag', index: tag };
-  }
+  // Keys for the first tags on Rate. The other letters have a job there: Z undo, F full screen,
+  // L favorite, X, C, V, B, N and M.
+  const RATE_TAG_KEYS = ['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', 'A', 'S', 'D', 'G', 'H', 'J', 'K'];
 
   // 8 becomes 8.5 and back again. 10 has no half above it.
   function toggleHalf(score) {
@@ -1606,7 +1615,7 @@
 
   function solveLookbook(count, aspectKey) {
     const width = 1080;
-    const height = aspectKey === '1:1' ? 1080 : 1350;
+    const { height } = CARD_PRESETS[aspectKey] || CARD_PRESETS['4:5'];
     const n = Math.max(1, count);
     const top = aspectKey === '1:1' ? 188 : 236;
     const footer = 58;
@@ -1636,7 +1645,7 @@
   // The first tile is the big one
   function solvePhotocards(count, aspectKey) {
     const width = 1080;
-    const height = aspectKey === '1:1' ? 1080 : 1350;
+    const { height } = CARD_PRESETS[aspectKey] || CARD_PRESETS['4:5'];
     const n = Math.max(0, count);
     const margin = 58;
     const top = aspectKey === '1:1' ? 196 : 250;
@@ -1687,7 +1696,7 @@
   // The first tile is the winner's photo, the rest are the small ones in the ranking
   function solveMusicShow(count, aspectKey) {
     const width = 1080;
-    const height = aspectKey === '1:1' ? 1080 : 1350;
+    const { height } = CARD_PRESETS[aspectKey] || CARD_PRESETS['4:5'];
     const n = Math.max(0, count);
     const rest = Math.max(0, n - 1);
     const cols = rest > 4 ? 2 : 1;
@@ -1721,14 +1730,15 @@
 
   // Fills an area with full rows. Earlier rows hold fewer photos, so those are bigger.
   // Picks the row count that shows a standing person largest without cropping to a thin strip.
-  function fillRows(count, area, gap, caption) {
+  // `part` is the share of a box that a member's biggest picture gets.
+  function fillRows(count, area, gap, caption, part = { w: 1, h: 1 }) {
     let best = null;
     for (let rows = 1; rows <= count; rows++) {
       const small = Math.floor(count / rows);
       const wide = rows - (count % rows); // Rows holding the smaller number
       const h = (area.h - gap * (rows - 1)) / rows - caption;
       const w = (area.w - gap * (Math.ceil(count / rows) - 1)) / Math.ceil(count / rows);
-      const shown = Math.min(h, w * 1.58);
+      const shown = Math.min(h * part.h, w * part.w * 1.58);
       if (h > 0 && (!best || shown > best.shown)) best = { rows, small, wide, h, shown };
     }
     const tiles = [];
@@ -1740,9 +1750,10 @@
     return tiles;
   }
 
-  function solveBigPhotos(layout, count, aspectKey) {
+  // `less` is room kept free under the title, for a group picture.
+  function solveBigPhotos(layout, count, aspectKey, part, less = 0) {
     const width = 1080;
-    const height = aspectKey === '1:1' ? 1080 : 1350;
+    const height = (CARD_PRESETS[aspectKey] || CARD_PRESETS['4:5']).height - less;
     const n = Math.max(0, count);
     if (layout === 'frames') {
       const top = 108;
@@ -1761,28 +1772,53 @@
       return { width, height: Math.round(last ? last.y + last.h : 300), top, tiles };
     }
     if (layout === 'solo') return { width, height, tiles: n ? [{ x: 0, y: 0, w: width, h: height }] : [] };
-    if (layout === 'wall') return { width, height, tiles: fillRows(n, { x: 0, y: 50, w: width, h: height - 50 }, 4, 0) };
+    if (layout === 'wall') return { width, height, tiles: fillRows(n, { x: 0, y: 50, w: width, h: height - 50 }, 4, 0, part) };
     if (layout === 'photocard') {
       const top = 96;
-      return { width, height, top, tiles: fillRows(n, { x: 18, y: top, w: width - 36, h: height - top - 18 }, 14, 0) };
+      return { width, height, top, tiles: fillRows(n, { x: 18, y: top, w: width - 36, h: height - top - 18 }, 14, 0, part) };
     }
     if (layout === 'lookbook') {
       const top = 112;
       const caption = 60;
-      return { width, height, top, caption, tiles: fillRows(n, { x: 0, y: top, w: width, h: height - top }, 4, caption) };
+      return { width, height, top, caption, tiles: fillRows(n, { x: 0, y: top, w: width, h: height - top }, 4, caption, part) };
     }
     const top = 112;
     const caption = 46;
     const heroCaption = 128;
     const rest = n - 1;
+    if (aspectKey === '9:16' && rest > 0) {
+      // The winner across the top, the others below
+      const heroH = Math.round((height - top) * 0.52);
+      const y = top + heroH + heroCaption + 6;
+      const others = fillRows(rest, { x: 0, y, w: width, h: height - y }, 6, caption, part);
+      return { width, height, top, caption, heroCaption, tiles: [{ x: 0, y: top, w: width, h: heroH }, ...others] };
+    }
     const heroW = rest < 1 ? width : rest <= 4 ? 640 : 560;
     const tiles = n ? [{ x: 0, y: top, w: heroW, h: height - top - heroCaption }] : [];
-    if (rest > 0) tiles.push(...fillRows(rest, { x: heroW + 6, y: top, w: width - heroW - 6, h: height - top }, 6, caption));
+    if (rest > 0) tiles.push(...fillRows(rest, { x: heroW + 6, y: top, w: width - heroW - 6, h: height - top }, 6, caption, part));
     return { width, height, top, caption, heroCaption, tiles };
   }
 
-  function solveLook(layout, count, aspectKey, big) {
-    if (big || PHOTO_LAYOUTS.includes(layout)) return solveBigPhotos(layout, count, aspectKey);
+  // The tall story shape only has the big version of each look
+  function usesBigPhotos(layout, big, aspectKey) {
+    return big || aspectKey === '9:16' || PHOTO_LAYOUTS.includes(layout);
+  }
+
+  // Can this layout show a group picture under the title?
+  function hasGroupBand(layout, big, aspectKey) {
+    return layout !== 'solo' && isLookLayout(layout) && usesBigPhotos(layout, big, aspectKey);
+  }
+
+  // `extra.part` comes from biggestPart(), and `extra.band` is the height of the group picture
+  function solveLook(layout, count, aspectKey, big, extra = {}) {
+    if (usesBigPhotos(layout, big, aspectKey)) {
+      const band = (layout !== 'solo' && extra.band) || 0;
+      const solved = solveBigPhotos(layout, count, aspectKey, extra.part, band);
+      if (!band) return solved;
+      const top = layout === 'wall' ? 50 : solved.top;
+      const tiles = solved.tiles.map((t) => ({ ...t, y: t.y + band }));
+      return { ...solved, height: solved.height + band, tiles, groupBox: { x: 0, y: top, w: solved.width, h: band - 6 } };
+    }
     if (layout === 'lookbook') return solveLookbook(count, aspectKey);
     if (layout === 'photocard') return solvePhotocards(count, aspectKey);
     return solveMusicShow(count, aspectKey);
@@ -1860,21 +1896,6 @@
 
   const TIER_TILE = { w: 248, h: 310 };
 
-  // Shape of a member's photo on the chosen card, so the cropper shows what will be exported
-  // index is the photo's place on the card. Left out, it is the last one.
-  function cardPhotoAspect(settings, count, index) {
-    const { cardLayout: layout, cardAspect } = settings;
-    if (isLookLayout(layout)) {
-      const big = settings.photoSize === 'big';
-      if (layout === 'photocard' && !big) return PHOTOCARD_PHOTO;
-      const { tiles } = solveLook(layout, Math.max(1, count), cardAspect, big);
-      const t = tiles[clamp(index ?? tiles.length - 1, 0, tiles.length - 1)];
-      return layout === 'photocard' ? (t.w - BIG_CARD_BORDER * 2) / (t.h - BIG_CARD_BORDER - BIG_CARD_NAME) : t.w / t.h;
-    }
-    if (settings.cardLayout === 'tierlist') return TIER_TILE.w / TIER_TILE.h;
-    return solveGrid(Math.max(1, count), settings.cardAspect, settings.cardColumns).tileAspect;
-  }
-
   // These rank by score. The others keep the session's order.
   const RANKED_LAYOUTS = ['photocard', 'musicshow', 'solo'];
 
@@ -1887,15 +1908,6 @@
     const next = ids.filter((id) => order.includes(id));
     const moving = new Set(next);
     return order.map((id) => (moving.has(id) ? next.shift() : id));
-  }
-
-  // The shape the cropper should use for one member, counting only members the card shows
-  function memberPhotoAspect(session, settings, memberId) {
-    const visible = session.order
-      .map((id) => (session.members[id] ? { ...session.members[id], id } : null))
-      .filter((m) => m && (settings.includeMissing || m.frameId));
-    const index = lookOrder(settings, visible).findIndex(({ member }) => member.id === memberId);
-    return cardPhotoAspect(settings, visible.length, Math.max(0, index));
   }
 
   function normalizeCrop(crop) {
@@ -2449,7 +2461,7 @@
   const PHOTO_KEYS = ['frameId', 'originalFrameId', 'crop'];
 
   // Brings a sent session into the app's copy. Anything changed in the app stays as it is, the rest
-  // follows the script, and no picture is ever dropped: one that loses its place goes to staging.
+  // follows the script, and no picture is ever dropped: one that loses its place stays with its member.
   function mergeSession(current, incoming) {
     const theirs = migrateSession(JSON.parse(JSON.stringify(incoming)));
     const sentIds = sessionFrameIds(theirs);
@@ -2457,7 +2469,7 @@
     delete theirs.received;
     if (!current) return { ...theirs, received: sentBefore || receivedCopy(theirs, sentIds) };
 
-    const out = JSON.parse(JSON.stringify(current));
+    const out = tidyPictures(JSON.parse(JSON.stringify(current)));
     const base = out.received || { meta: {}, order: [], members: {}, photoIds: [] };
     const pick = (mine, was, sent) => (sameValue(mine, was) ? sent : mine);
 
@@ -2469,9 +2481,12 @@
     out.meta.manualFields = [...new Set([...(out.meta.manualFields || []), ...theirs.meta.manualFields])];
 
     const replaced = [];
+    // Where a picture that is new here belongs: the member it was taken for, or the place a backup gives it
+    const homes = new Map(theirs.sorted.map((x) => [x.frameId, x.to]));
     for (const [id, sent] of Object.entries(theirs.members)) {
       const mine = out.members[id];
       const was = base.members[id];
+      if (sent.frameId) homes.set(sent.frameId, id);
       if (!mine) {
         if (!was) out.members[id] = sent; // Otherwise it was removed in the app
         continue;
@@ -2481,6 +2496,9 @@
       }
       if (was && sameValue(photoPart(mine), photoPart(was)) && !sameValue(photoPart(mine), photoPart(sent))) {
         replaced.push(mine.frameId, mine.originalFrameId);
+        // Taken again: the member keeps both. Taken away: it goes back to the unsorted pictures.
+        for (const old of [mine.frameId, mine.originalFrameId]) if (old && sent.frameId) homes.set(old, id);
+        if (mine.crop && mine.frameId) out.crops[mine.frameId] = mine.crop;
         for (const key of PHOTO_KEYS) {
           if (sent[key] === undefined) delete mine[key];
           else mine[key] = sent[key];
@@ -2496,18 +2514,26 @@
     const order = sameValue(out.order, base.order) ? theirs.order : out.order;
     out.order = [...new Set([...order, ...out.order, ...theirs.order])].filter((id) => out.members[id]);
 
-    const placed = new Set(Object.values(out.members).flatMap((m) => [m.frameId, m.originalFrameId]));
+    const placed = new Set([...Object.values(out.members).flatMap((m) => [m.frameId, m.originalFrameId]), ...out.sorted.map((x) => x.frameId), ...Object.values(out.originals)]);
     const known = new Set([...base.photoIds, ...sessionFrameIds(out)]);
-    const times = new Map([...out.staging, ...theirs.staging].map((x) => [x.frameId, x.time]));
+    const times = new Map([...out.staging, ...theirs.staging, ...theirs.sorted].map((x) => [x.frameId, x.time]));
     const arrivals = [...sentIds.filter((id) => !known.has(id)), ...replaced.filter(Boolean)];
     const staged = out.staging.filter((x) => !placed.has(x.frameId));
     const stagedIds = new Set(staged.map((x) => x.frameId));
     const added = [...new Set(arrivals)].filter((id) => !placed.has(id) && !stagedIds.has(id));
-    out.staging = [...added.map((frameId) => ({ frameId, time: times.get(frameId) || 0 })), ...staged];
+    const isHome = (to) => Boolean(to) && (isPile(to) || Boolean(out.members[to]));
+    for (const frameId of added) {
+      if (!isHome(homes.get(frameId))) continue;
+      out.sorted.push({ frameId, time: times.get(frameId) || 0, to: homes.get(frameId) });
+      if (theirs.crops[frameId]) out.crops[frameId] = theirs.crops[frameId];
+      if (theirs.originals[frameId]) out.originals[frameId] = theirs.originals[frameId];
+    }
+    out.staging = [...added.filter((id) => !isHome(homes.get(id))).map((frameId) => ({ frameId, time: times.get(frameId) || 0 })), ...staged];
+    out.stars = [...new Set([...out.stars, ...theirs.stars.filter((id) => added.includes(id))])];
 
     out.startedByUser = out.startedByUser || theirs.startedByUser;
     out.received = receivedCopy(theirs, [...new Set([...base.photoIds, ...sentIds])]);
-    return out;
+    return tidyPictures(out);
   }
 
   // The script owns groups and member names. Spellings linked in the app are kept.
@@ -2654,6 +2680,250 @@
     const lines = [];
     for (let v = 10; v > low - step; v -= step) lines.push(v);
     return lines;
+  }
+
+  // =========================================================================
+  // App only: every picture of a session, and where it belongs (Pure)
+  // build-app.js puts this file after core.js.
+  //
+  // A member's main picture is still `member.frameId` with `member.crop`, and unsorted pictures are
+  // still in `staging`, so older versions read these sessions as before. The rest is added beside it:
+  //   sorted     [{ frameId, time, to }]  other pictures of a member, the group pile and the skipped pile
+  //   stars      [frameId]                pictures chosen for the card, in order
+  //   crops      { frameId: crop }        crops of pictures that aren't a member's main one
+  //   originals  { frameId: frameId }     the picture an enhanced one came from, unless it is a main one
+  // =========================================================================
+  const GROUP_PILE = 'group';
+  const SKIP_PILE = 'skip';
+  const BURST_GAP = 0.8; // Seconds. Pictures closer together than this are one burst.
+  const MAX_CARD_PICTURES = 5;
+
+  function isPile(place) {
+    return place === GROUP_PILE || place === SKIP_PILE;
+  }
+
+  // Makes the added parts agree with the rest, because an older version may have changed that
+  function tidyPictures(s) {
+    const text = (id) => typeof id === 'string' && id !== '';
+    s.stars = Array.isArray(s.stars) ? [...new Set(s.stars.filter(text))] : [];
+    for (const key of ['crops', 'originals']) if (!s[key] || typeof s[key] !== 'object') s[key] = {};
+    const seen = new Set(Object.values(s.members).flatMap((m) => (m ? [m.frameId, m.originalFrameId] : [])).filter(Boolean));
+    const homeless = [];
+    s.sorted = (Array.isArray(s.sorted) ? s.sorted : []).filter((x) => {
+      if (!x || !text(x.frameId) || seen.has(x.frameId)) return false;
+      seen.add(x.frameId);
+      if (isPile(x.to) || s.members[x.to]) return true;
+      homeless.push({ frameId: x.frameId, time: x.time });
+      return false;
+    });
+    const waiting = new Set(homeless.map((x) => x.frameId));
+    s.staging = [...homeless, ...s.staging.filter((x) => x && !seen.has(x.frameId) && !waiting.has(x.frameId))];
+    for (const [id, m] of Object.entries(s.members)) {
+      const next = m && !m.frameId && s.sorted.find((x) => x.to === id);
+      if (next) setMainPicture(s, id, next.frameId);
+    }
+    return s;
+  }
+
+  // Every picture with its place: '' for unsorted, a pile, or a member's id. In the order of the video.
+  function pictureList(s, timeOf = () => null) {
+    const at = (id, time) => timeOf(id) ?? (Number(time) || 0);
+    const list = [
+      ...s.staging.map((x) => ({ id: x.frameId, time: at(x.frameId, x.time), to: '' })),
+      ...s.sorted.map((x) => ({ id: x.frameId, time: at(x.frameId, x.time), to: x.to })),
+      ...s.order.filter((id) => s.members[id] && s.members[id].frameId)
+        .map((id) => ({ id: s.members[id].frameId, time: at(s.members[id].frameId, 0), to: id })),
+    ];
+    list.sort((a, b) => a.time - b.time || (a.id < b.id ? -1 : 1));
+    let burst = -1;
+    return list.map((p, i) => {
+      if (!i || p.time - list[i - 1].time > BURST_GAP) burst++;
+      return { ...p, burst };
+    });
+  }
+
+  function cropOf(s, id) {
+    const m = Object.values(s.members).find((x) => x && x.frameId === id);
+    return (m && m.crop) || s.crops[id] || null;
+  }
+
+  function setPictureCrop(s, id, crop) {
+    const m = Object.values(s.members).find((x) => x && x.frameId === id);
+    if (m) m.crop = normalizeCrop(crop);
+    else s.crops[id] = normalizeCrop(crop);
+  }
+
+  // Swaps a member's main picture. The one before stays with the member, with its crop. '' leaves none.
+  function setMainPicture(s, memberId, id, time = 0) {
+    const m = s.members[memberId];
+    if (!m || m.frameId === id) return;
+    if (m.frameId) {
+      s.sorted.push({ frameId: m.frameId, time, to: memberId });
+      if (m.crop) s.crops[m.frameId] = m.crop;
+      if (m.originalFrameId) s.originals[m.frameId] = m.originalFrameId;
+    }
+    delete m.originalFrameId;
+    m.frameId = id;
+    m.crop = normalizeCrop(s.crops[id]);
+    if (!id) return;
+    s.sorted = s.sorted.filter((x) => x.frameId !== id);
+    if (s.originals[id]) m.originalFrameId = s.originals[id];
+    delete s.crops[id];
+    delete s.originals[id];
+  }
+
+  // The first chosen picture is the main one. Without one, the main picture stays unless it is blurry
+  // and a sharp one came in.
+  function settleMain(s, memberId, list, isBlurry) {
+    const own = list.filter((p) => p.to === memberId);
+    const has = (id) => own.some((p) => p.id === id);
+    const now = s.members[memberId].frameId;
+    let next = s.stars.find(has);
+    if (!next && has(now) && !isBlurry(now)) next = now;
+    if (!next) next = (own.find((p) => !isBlurry(p.id)) || own.find((p) => p.id === now) || own[0] || { id: '' }).id;
+    const time = own.find((p) => p.id === now);
+    setMainPicture(s, memberId, next, time ? time.time : 0);
+  }
+
+  // Moves pictures to a member, a pile, or back to unsorted ('')
+  function placePictures(s, ids, to, { timeOf = () => null, isBlurry = () => false } = {}) {
+    if (to && !isPile(to) && !s.members[to]) return;
+    const moving = new Set(ids);
+    const times = new Map(pictureList(s, timeOf).filter((p) => moving.has(p.id)).map((p) => [p.id, p.time]));
+    const touched = new Set(to && !isPile(to) ? [to] : []);
+    for (const id of s.order) {
+      if (!s.members[id] || !moving.has(s.members[id].frameId)) continue;
+      touched.add(id);
+      setMainPicture(s, id, '');
+    }
+    s.staging = s.staging.filter((x) => !moving.has(x.frameId));
+    s.sorted = s.sorted.filter((x) => !moving.has(x.frameId));
+    for (const [frameId, time] of times) {
+      if (to) s.sorted.push({ frameId, time, to });
+      else s.staging.push({ frameId, time });
+    }
+    if (to === SKIP_PILE) s.stars = s.stars.filter((id) => !moving.has(id));
+    const list = pictureList(s, timeOf);
+    for (const id of touched) settleMain(s, id, list, isBlurry);
+  }
+
+  // Puts a picture on the card or takes it off. `main` makes it the member's first one.
+  function starPicture(s, id, main, ctx = {}) {
+    const has = s.stars.includes(id);
+    const others = s.stars.filter((x) => x !== id);
+    s.stars = main ? [id, ...others] : has ? others : [...others, id];
+    const list = pictureList(s, ctx.timeOf);
+    const place = (list.find((p) => p.id === id) || {}).to;
+    if (place && !isPile(place)) settleMain(s, place, list, ctx.isBlurry || (() => false));
+  }
+
+  // The pictures a card uses for one member or the group pile: the main one, the chosen ones, then
+  // one sharp picture from each other burst, and blurry ones only when nothing else is left
+  function cardPictures(s, place, count, list, isBlurry = () => false) {
+    const own = list.filter((p) => p.to === place);
+    const byId = new Map(own.map((p) => [p.id, p]));
+    const main = s.members[place] && s.members[place].frameId;
+    const chosen = [...new Set([main, ...s.stars])].map((id) => byId.get(id)).filter(Boolean);
+    const bursts = new Set(chosen.map((p) => p.burst));
+    const rest = own.filter((p) => !chosen.includes(p));
+    const fresh = [];
+    const more = [];
+    for (const p of rest.filter((x) => !isBlurry(x.id))) {
+      (bursts.has(p.burst) ? more : fresh).push(p);
+      bursts.add(p.burst);
+    }
+    return [...chosen, ...fresh, ...more, ...rest.filter((p) => isBlurry(p.id))].slice(0, count).map((p) => p.id);
+  }
+
+  // Puts a picture in one of the spots a card gives a member. A picture already there trades places.
+  function swapCardPicture(s, place, shown, spot, id, ctx = {}) {
+    const next = [...shown];
+    const before = next.indexOf(id);
+    if (before >= 0) next[before] = next[spot];
+    next[spot] = id;
+    const list = pictureList(s, ctx.timeOf);
+    const own = new Set(list.filter((p) => p.to === place).map((p) => p.id));
+    s.stars = [...s.stars.filter((x) => !own.has(x)), ...next];
+    if (s.members[place]) settleMain(s, place, list, ctx.isBlurry || (() => false));
+  }
+
+  // Splits a box on a card between one member's pictures. The first one is the biggest.
+  function splitPictures(arrange, count, box, gap) {
+    const n = Math.max(1, count);
+    const across = (list, area) => {
+      const w = (area.w - gap * (list - 1)) / list;
+      return Array.from({ length: list }, (_, i) => ({ x: area.x + i * (w + gap), y: area.y, w, h: area.h }));
+    };
+    if (n === 1 || arrange === 'one') return [{ ...box }];
+    if (arrange === 'main') {
+      const w = (box.w - gap) * (2 / 3);
+      const h = (box.h - gap * (n - 2)) / (n - 1);
+      const small = Array.from({ length: n - 1 }, (_, i) => ({ x: box.x + w + gap, y: box.y + i * (h + gap), w: box.w - w - gap, h }));
+      return [{ ...box, w }, ...small];
+    }
+    if (arrange === 'film') {
+      const h = (box.h - gap) * 0.7;
+      return [{ ...box, h }, ...across(n - 1, { x: box.x, y: box.y + h + gap, w: box.w, h: box.h - h - gap })];
+    }
+    return across(n, box);
+  }
+
+  // How much of a member's box the biggest picture gets, so layouts can pick a shape that suits it
+  function biggestPart(arrange, count) {
+    const [first] = splitPictures(arrange, count, { x: 0, y: 0, w: 1, h: 1 }, 0);
+    return { w: first.w, h: first.h };
+  }
+
+  // The number keys on Rate. `quick` means the last digit was typed just before this one:
+  // 8 then 5 makes 8.5, and 1 then 0 makes 10. A 0 on its own is 10.
+  function typedScore(score, digit, quick) {
+    if (quick && digit === 0 && score === 1) return 10;
+    if (quick && digit === 5 && score !== null && score < 10 && Number.isInteger(score)) return score + 0.5;
+    return digit || 10;
+  }
+
+  // Compares how much fine detail a picture has with the best of its burst.
+  // Returns the ids that look blurry beside the others. A picture on its own is never marked.
+  function blurryPictures(list, sharpness) {
+    const best = new Map();
+    for (const p of list) if (sharpness[p.id] > 0) best.set(p.burst, Math.max(best.get(p.burst) || 0, sharpness[p.id]));
+    return new Set(list.filter((p) => sharpness[p.id] > 0 && sharpness[p.id] < best.get(p.burst) * 0.4).map((p) => p.id));
+  }
+
+  // Variance of the Laplacian: high for crisp edges, low for motion blur
+  function sharpnessOf(rgba, width, height) {
+    const grey = new Float32Array(width * height);
+    for (let i = 0; i < grey.length; i++) grey[i] = rgba[i * 4] * 0.299 + rgba[i * 4 + 1] * 0.587 + rgba[i * 4 + 2] * 0.114;
+    let sum = 0;
+    let squares = 0;
+    let n = 0;
+    for (let y = 1; y < height - 1; y++) {
+      for (let x = 1; x < width - 1; x++) {
+        const i = y * width + x;
+        const v = grey[i - 1] + grey[i + 1] + grey[i - width] + grey[i + width] - 4 * grey[i];
+        sum += v;
+        squares += v * v;
+        n++;
+      }
+    }
+    return n ? squares / n - (sum / n) ** 2 : 0;
+  }
+
+  // A picture without its own crop follows the nearest one in its burst that has been moved,
+  // because a person hardly moves between shots
+  function pictureCrop(s, id, list) {
+    const moved = (x) => {
+      const crop = cropOf(s, x);
+      return crop && !sameValue(normalizeCrop(crop), normalizeCrop(null)) ? crop : null;
+    };
+    if (moved(id)) return moved(id);
+    const at = list.findIndex((p) => p.id === id);
+    if (at < 0) return null;
+    const near = list
+      .map((p, i) => ({ p, far: Math.abs(i - at) }))
+      .filter(({ p, far }) => far && p.burst === list[at].burst && p.to === list[at].to && moved(p.id))
+      .sort((a, b) => a.far - b.far)[0];
+    return near ? moved(near.p.id) : null;
   }
   /* __KFR_CORE_END__ */
 
@@ -3398,7 +3668,8 @@
   let conflictWarning = '';
   let navRetryTimer = null;
   const undoStack = [];
-  const scrollByView = new Map(); // Scroll position per tab, with the cropper as its own view
+  const UNDO_STEPS = IN_APP ? 200 : 25;
+  const scrollByView = new Map(); // Scroll position per tab
   let sessionSplitScroll = [0, 0];
   let renderedView = '';
   const thumbUrlCache = new Map();
@@ -3463,7 +3734,7 @@
 
   function pushUndo(label, snapshot) {
     undoStack.push({ label, snapshot: JSON.stringify(snapshot) });
-    if (undoStack.length > 25) undoStack.shift();
+    if (undoStack.length > UNDO_STEPS) undoStack.shift();
     updateUndoButton();
   }
 
@@ -3472,7 +3743,7 @@
     const top = undoStack[undoStack.length - 1];
     if (top && top.key === key) return;
     undoStack.push({ key, label, snapshot: JSON.stringify(session) });
-    if (undoStack.length > 25) undoStack.shift();
+    if (undoStack.length > UNDO_STEPS) undoStack.shift();
     updateUndoButton();
   }
 
@@ -3794,7 +4065,7 @@
         Object.assign(parsed, chooseDate(parsed, meta.uploadDate, settings.dateSource));
         const changed = applyDetectedMeta(parsed, meta.title);
         if (changed) scheduleSave();
-        if ((changed || !shown) && activeTab === 'session' && !isTypingInDrawer()) {
+        if ((changed || !shown) && activeTab === (IN_APP ? 'stage' : 'session') && !isTypingInDrawer()) {
           renderActiveTab();
         }
         shown = true;
@@ -4315,7 +4586,6 @@
       logStatus(stagingFullMessage(), 'warn');
     }
     session.members[memberId].frameId = '';
-    if (IN_APP) closeCropper(memberId);
     scheduleSave();
     renderActiveTab();
   }
@@ -4328,7 +4598,6 @@
     if (!fid) return;
     const name = member.name || 'member';
     member.frameId = '';
-    if (IN_APP) closeCropper(memberId);
     const stillUsedInCurrent =
       activeSessionMembers(session).some((m) => m.frameId === fid) ||
       (Array.isArray(session.staging) && session.staging.some((x) => x.frameId === fid));
@@ -4506,14 +4775,9 @@
     return card;
   }
 
-  // The app's cropper and rate view take over the Session tab while they're open
-  function isAppViewOpen() {
-    return IN_APP && Boolean(cropMemberId || isRating());
-  }
-
   // Keys that apply to what is picked in the panel: a burst, or a selected staged picture
   function handlePickKeys(event) {
-    const visible = drawerOpen && activeTab === 'session' && session && !isAppViewOpen() &&
+    const visible = drawerOpen && activeTab === 'session' && session &&
       (isPopoutOpen() || !document.fullscreenElement);
     if (!visible || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false;
     const burst = pendingBurst();
@@ -5081,11 +5345,11 @@
     .drawer.look .brand { white-space: nowrap; }
     .drawer.look .top-bar .row { flex-wrap: nowrap; }
     .drawer.look .top-bar .btn { white-space: nowrap; }
-    .drawer.look :is(.brand, .kpi-val) { color: var(--k-ink); }
-    .drawer.look :is(.muted, .version, .tab-btn, .sub-tab, label.field, .export-sec-label, .kpi-lbl, .hex-readout, .stat-num, .rate-progress, .cmp-empty, .log-info) { color: var(--k-sub); }
-    .drawer.look :is(.tab-btn, .sub-tab):hover { color: var(--k-ink); background: transparent; }
+    .drawer.look .brand { color: var(--k-ink); }
+    .drawer.look :is(.muted, .version, .tab-btn, label.field, .log-info) { color: var(--k-sub); }
+    .drawer.look .tab-btn:hover { color: var(--k-ink); background: transparent; }
     .drawer.look .tab-btn.active { color: var(--k-ink); border-bottom-color: var(--k-accent); }
-    .drawer.look :is(.card, .kpi-card, .cmp-hdr, .cmp-tile, .best-tile, .library-item, .stage-item, .crop-wrap, .kfr-details, .member-card, .sub-tabs, .order-chip, .tag-dropdown-menu) {
+    .drawer.look :is(.card, .stage-item, .kfr-details, .member-card) {
       background: var(--k-surface); color: var(--k-ink); border-color: var(--k-line); border-radius: var(--k-radius); box-shadow: none;
     }
     .drawer.look :is(input[type="text"], input[type="number"], select, textarea) {
@@ -5093,30 +5357,30 @@
     }
     .drawer.look ::placeholder { color: var(--k-sub); opacity: 1; }
     .drawer.look input[type="checkbox"] { accent-color: var(--k-accent); }
-    .drawer.look :is(.btn, .tag-pill, .cmp-chip) { background: var(--k-btn); color: var(--k-ink); border-color: transparent; border-radius: var(--k-radius); }
-    .drawer.look :is(.btn, .tag-pill, .cmp-chip, .library-item, .stage-item, .kpi-card):hover { border-color: var(--k-edge); }
+    .drawer.look .btn { background: var(--k-btn); color: var(--k-ink); border-color: transparent; border-radius: var(--k-radius); }
+    .drawer.look :is(.btn, .stage-item):hover { border-color: var(--k-edge); }
     .drawer.look .btn.primary, .drawer.look .btn.primary:hover { background: var(--k-strong); color: var(--k-on-strong); }
-    .drawer.look :is(.btn.active, .tag-pill.selected, .cmp-chip.active, .sub-tab.active, .tag-dropdown-item.selected) {
+    .drawer.look .btn.active {
       background: var(--k-accent); color: var(--k-on-accent); border-color: transparent; border-radius: var(--k-radius);
     }
     .drawer.look .btn.danger { color: var(--k-err); }
     .drawer.look .btn.gold { color: var(--k-warn); }
-    .drawer.look :is(.kfr-details > summary, .chip-arrow, .chip-idx, .folder-name, .rate-score) { color: var(--k-ink); }
+    .drawer.look :is(.kfr-details > summary, .folder-name) { color: var(--k-ink); }
     .drawer.look .kfr-details > summary::before { color: var(--k-sub); }
-    .drawer.look :is(.thumb-box, .stage-thumb-wrap, .best-thumb, .cmp-thumb, .library-item img, .rate-photo, .burst-big) { background: var(--k-photo); color: var(--k-sub); border-color: var(--k-line); }
+    .drawer.look :is(.thumb-box, .stage-thumb-wrap, .burst-big) { background: var(--k-photo); color: var(--k-sub); border-color: var(--k-line); }
     .drawer.look .thumb-box { border-radius: var(--k-radius); }
     .drawer.look .stage-item.selected { border-color: var(--k-accent); }
     .drawer.look .status-log { background: var(--k-surface); border-top-color: var(--k-line); }
-    .drawer.look :is(.log-ok, .delta-pill.delta-up) { color: var(--k-ok); }
+    .drawer.look .log-ok { color: var(--k-ok); }
     .drawer.look .log-warn { color: var(--k-warn); }
-    .drawer.look :is(.log-err, .delta-pill.delta-down) { color: var(--k-err); }
-    .drawer.look :is(.badge:not(.sharp, .dup), .tier-pill, .delta-pill) { background: var(--k-btn); color: var(--k-ink); border: 1px solid var(--k-edge); }
+    .drawer.look .log-err { color: var(--k-err); }
+    .drawer.look .badge:not(.sharp, .dup) { background: var(--k-btn); color: var(--k-ink); border: 1px solid var(--k-edge); }
     .drawer.look .banner { background: var(--k-btn); color: var(--k-ink); border-bottom-color: var(--k-line); }
     .drawer.look .banner .btn { background: var(--k-strong); color: var(--k-on-strong); }
     .drawer.look .toast-banner { background: var(--k-strong); color: var(--k-on-strong); border-color: transparent; }
     .drawer.look :is(button, input, select, textarea, summary, .stage-item):focus-visible { outline: 2px solid var(--k-ink); outline-offset: 2px; }
     .drawer.look .drop-over { outline-color: var(--k-accent); }
-    .drawer.look :is(.body, .split-col, .staging-strip, .status-log, .tag-dropdown-menu, .rate-members) { scrollbar-color: var(--k-edge) transparent; }
+    .drawer.look :is(.body, .split-col, .staging-strip, .status-log) { scrollbar-color: var(--k-edge) transparent; }
     .drawer.look :is(.member-card, .member-card:hover) { border-left-width: 1px; border-color: var(--k-line); }
 
     /* Lookbook: hairlines and big serif lettering instead of boxes */
@@ -5125,48 +5389,23 @@
     .drawer.look-lookbook :is(.card, .member-card) { border-width: 1px 0 0; border-color: var(--k-ink); padding-left: 0; padding-right: 0; }
 
     /* Photocards: a foil edge for S, silver for A */
-    .drawer.look-photocard { --k-foil: conic-gradient(from 210deg at 50% 45%, #ffd1ec, #fff6c9, #c4f5e6, #bcdcff, #e3caff, #ffd1ec, #fff6c9, #c4f5e6, #bcdcff, #ffd1ec); --k-silver: linear-gradient(135deg, #f7f9fc, #c3ccd8 30%, #ffffff 50%, #b9c3d1 72%, #eef2f7); }
-    .drawer.look-photocard :is(.brand, strong, .btn, .tab-btn, .tag-pill, .sub-tab, .kpi-val, .stat-head, label.field) { font-weight: 400; }
+    .drawer.look-photocard :is(.brand, strong, .btn, .tab-btn, label.field) { font-weight: 400; }
     .drawer.look-photocard .brand { font-size: 19px; }
-    .drawer.look-photocard .thumb-box { padding: 4px; border: 0; background: #ffffff; box-shadow: 0 2px 6px rgba(48, 66, 120, 0.25); border-radius: 7px; }
+    .drawer.look-photocard .thumb-box { padding: 4px; border: 0; box-shadow: 0 2px 6px rgba(48, 66, 120, 0.25); border-radius: 7px; }
     .drawer.look-photocard .thumb-box img { border-radius: 4px; }
 
     /* Music show: condensed italics and slanted keys */
     .drawer.look-musicshow .brand { font: italic 900 23px/1.1 var(--k-display); }
     .drawer.look-musicshow .version { font: 600 11px ${FONT_STACK}; }
-    .drawer.look-musicshow :is(.tab-btn, .btn, .sub-tab, .kpi-val, .cmp-chip, .tag-pill) { font-family: var(--k-display); font-weight: 700; }
+    .drawer.look-musicshow :is(.tab-btn, .btn) { font-family: var(--k-display); font-weight: 700; }
     .drawer.look-musicshow .tab-btn { font-size: 16px; }
     .drawer.look-musicshow .btn { font-size: 15px; }
-    .drawer.look-musicshow :is(.btn.sm, .tag-pill, .cmp-chip) { font-size: 14px; }
-    .drawer.look-musicshow :is(.brand, .kpi-val, .member-card strong) { letter-spacing: 0; }
+    .drawer.look-musicshow .btn.sm { font-size: 14px; }
+    .drawer.look-musicshow :is(.brand, .member-card strong) { letter-spacing: 0; }
     .drawer.look-musicshow .member-card strong { font: 700 18px/1.2 var(--k-display); }
 
-    /* Rate view in a look */
-
-    /* The big photo is as wide as its height limit allows */
-    /* App only. build-app.js puts this file at the end of the panel's styles. */
-    .tag-dropdown-menu {
-      scrollbar-width: thin;
-      scrollbar-color: #3a3a4b transparent;
-    }
-    .tag-dropdown-menu::-webkit-scrollbar {
-      width: 8px;
-      height: 8px;
-    }
-    .tag-dropdown-menu::-webkit-scrollbar-track {
-      background: transparent;
-    }
-    .tag-dropdown-menu::-webkit-scrollbar-thumb {
-      background: #3a3a4b;
-      border-radius: 999px;
-      border: 2px solid transparent;
-      background-clip: content-box;
-    }
-    .tag-dropdown-menu::-webkit-scrollbar-thumb:hover {
-      background: #52526a;
-      background-clip: content-box;
-    }
-    .fav-btn.is-fav, .drawer.look .fav-btn.is-fav { color: #f43f5e; border-color: #f43f5e; }
+    /* App only: Best fits, All pictures, Stats, Compare, Groups and Settings.
+       build-app.js puts this file and look.css at the end of the panel's styles. */
     .library-grid {
       display: grid;
       grid-template-columns: repeat(auto-fill, minmax(100px, 1fr));
@@ -5194,23 +5433,6 @@
     }
     .library-item { font-size: 12px; }
     .library-item .muted { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .session-thumb { width: 66px; min-width: 0; text-align: center; }
-    .session-thumb img { width: 66px; height: 44px; object-fit: cover; border-radius: 4px; display: block; }
-    .session-thumb .muted { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .in-popout .session-thumb, .in-popout .session-thumb img { width: 110px; }
-    .in-popout .session-thumb img { height: 70px; }
-    .rate-photo { width: 100%; height: 42vh; min-height: 200px; object-fit: contain; border-radius: 8px; background: #0f0f14; }
-    .rate-empty { display: flex; align-items: center; justify-content: center; }
-    .rate-name { font-size: 18px; }
-    .rate-score { font-size: 18px; color: #c4b5fd; }
-    .in-popout .rate-photo { height: 58vh; }
-    .member-card:has(.tag-dropdown[open]) { position: relative; z-index: 20; }
-    .member-card.tier-S { border-left-color: #f59e0b; background: linear-gradient(90deg, rgba(245, 158, 11, 0.08), #171721 38%); }
-    .member-card.tier-A { border-left-color: #8b5cf6; background: linear-gradient(90deg, rgba(139, 92, 246, 0.08), #171721 38%); }
-    .member-card.tier-B { border-left-color: #38bdf8; background: linear-gradient(90deg, rgba(56, 189, 248, 0.07), #171721 38%); }
-    .member-card.tier-C { border-left-color: #94a3b8; }
-    .member-card.tier-D { border-left-color: #52525b; }
-    .session-progress { padding: 8px 10px; gap: 6px; }
     .tag-pill {
       padding: 2px 7px;
       border-radius: 999px;
@@ -5221,143 +5443,11 @@
       cursor: pointer;
     }
     .tag-pill.selected { background: #4c1d95; border-color: #8b5cf6; color: #f5f3ff; }
-    .tag-dropdown { position: relative; display: inline-block; }
-    .tag-dropdown-btn { list-style: none; user-select: none; }
-    .tag-dropdown-btn::-webkit-details-marker { display: none; }
-    .tag-dropdown[open] > .tag-dropdown-btn { border-color: #8b5cf6; color: #f5f3ff; background: rgba(139, 92, 246, 0.22); }
-    .tag-dropdown-menu {
-      position: absolute;
-      left: 0;
-      top: calc(100% + 4px);
-      z-index: 25;
-      min-width: 190px;
-      max-height: 240px;
-      overflow-y: auto;
-      background: #1b1b26;
-      border: 1px solid #3f3f52;
-      border-radius: 8px;
-      padding: 6px;
-      display: flex;
-      flex-direction: column;
-      gap: 3px;
-      box-shadow: 0 10px 26px rgba(0, 0, 0, 0.55);
-    }
-    .tag-dropdown-item {
-      display: flex;
-      align-items: center;
-      gap: 7px;
-      padding: 4px 6px;
-      border-radius: 5px;
-      font-size: 11.5px;
-      color: #e4e4e7;
-      cursor: pointer;
-    }
-    .tag-dropdown-item:hover { background: #272736; }
-    .tag-dropdown-item.selected { background: rgba(139, 92, 246, 0.22); color: #f5f3ff; }
-    .tag-dropdown-input { width: 100% !important; margin-top: 3px; box-sizing: border-box; }
-    .crop-wrap {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 8px;
-      background: #101015;
-      border: 1px solid #2e2e3a;
-      border-radius: 10px;
-      padding: 10px;
-    }
-    .crop-canvas {
-      border-radius: 12px;
-      border: 2px solid #8b5cf6;
-      cursor: grab;
-      touch-action: none;
-      max-width: 100%;
-    }
-    .crop-canvas:active { cursor: grabbing; }
-    .preview-canvas {
-      width: 100%;
-      height: auto;
-      border-radius: 10px;
-      border: 1px solid #32323e;
-      display: block;
-    }
-    .rate-top-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-    .rate-progress { font-size: 11px; font-weight: 700; color: #c4b5fd; white-space: nowrap; }
-    .export-sec-label {
-      font-size: 10px;
-      font-weight: 800;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      color: #a1a1aa;
-      margin-top: 2px;
-    }
-    .export-divider { height: 1px; background: #272735; margin: 2px 0; }
-    .preset-chip { display: inline-flex; align-items: center; gap: 2px; }
-    .tier-btn.btn.sm { padding: 2px 7px; min-width: 26px; }
-    .score-row { flex-wrap: nowrap; }
-    .score-row input[type="number"] { flex: 0 0 52px; width: 52px; }
-    .score-row .btn.sm { flex: 1 1 0; min-width: 0; max-width: 40px; padding-left: 2px; padding-right: 2px; }
-    .tier-btn-S:hover { border-color: rgba(245, 158, 11, 0.7); color: #fde047; }
-    .tier-btn-A:hover { border-color: rgba(139, 92, 246, 0.7); color: #ddd6fe; }
-    .tier-btn-B:hover { border-color: rgba(56, 189, 248, 0.7); color: #7dd3fc; }
-    .tier-btn-C:hover { border-color: rgba(16, 185, 129, 0.7); color: #6ee7b7; }
-    .tier-btn-D:hover { border-color: rgba(148, 163, 184, 0.65); color: #e2e8f0; }
-    .tier-btn-S.active { background: rgba(245, 158, 11, 0.25); border-color: #f59e0b; color: #fef08a; }
-    .tier-btn-A.active { background: rgba(139, 92, 246, 0.3); border-color: #a78bfa; color: #f5f3ff; }
-    .tier-btn-B.active { background: rgba(14, 165, 233, 0.25); border-color: #38bdf8; color: #bae6fd; }
-    .tier-btn-C.active { background: rgba(16, 185, 129, 0.25); border-color: #34d399; color: #a7f3d0; }
-    .tier-btn-D.active { background: rgba(100, 116, 139, 0.32); border-color: #94a3b8; color: #f1f5f9; }
     input[type="text"].tag-input { width: 72px; padding: 2px 6px; font-size: 10px; }
-    .sub-tabs {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 4px;
-      background: #14141c;
-      border: 1px solid #2a2a36;
-      border-radius: 10px;
-      padding: 3px;
-    }
-    .sub-tab {
-      background: transparent;
-      color: #a1a1aa;
-      border: 1px solid transparent;
-      border-radius: 7px;
-      padding: 6px 8px;
-      font-size: 11.5px;
-      font-weight: 700;
-      cursor: pointer;
-      transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
-    }
-    .sub-tab:hover { color: #f4f4f5; background: #20202b; }
-    .sub-tab.active {
-      color: #f5f3ff;
-      background: linear-gradient(135deg, rgba(139, 92, 246, 0.35), rgba(56, 189, 248, 0.22));
-      border-color: rgba(139, 92, 246, 0.6);
-    }
-    .sub-tab:focus-visible, .cmp-chip:focus-visible, .stat-row-btn:focus-visible, .chip-arrow:focus-visible {
+    .cmp-chip:focus-visible, .stat-row-btn:focus-visible {
       outline: 2px solid #8b5cf6;
       outline-offset: 1px;
     }
-    .preview-sticky { align-self: flex-start; }
-    .drawer:not(.in-popout) .export-split > :last-child { order: -1; }
-    .drawer:not(.in-popout) .preview-sticky { align-self: stretch; }
-    .drawer .preview-canvas.is-tall { max-height: none; }
-    .drawer:not(.in-popout) .preview-canvas { width: auto; max-width: 100%; max-height: 44vh; margin: 0 auto; }
-    @media (min-width: 721px) {
-      .preview-sticky { position: sticky; top: 8px; }
-    }
-    .hex-readout { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px; color: #a1a1aa; }
-    .swatch-row { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
-    .swatch-btn {
-      width: 22px;
-      height: 22px;
-      border-radius: 6px;
-      border: 1.5px solid rgba(255, 255, 255, 0.25);
-      cursor: pointer;
-      padding: 0;
-    }
-    .swatch-btn:hover { transform: scale(1.08); }
-    .chip-idx { font-size: 9px; font-weight: 800; color: #8b5cf6; margin-right: 1px; }
-    .chip-arrow:disabled { opacity: 0.28; cursor: default; }
     .empty-state { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
     .kpi-grid {
       display: grid;
@@ -5474,183 +5564,16 @@
     .cmp-thumb { width: 100%; aspect-ratio: 4 / 5; object-fit: cover; display: block; background: #101016; }
     .cmp-empty { display: flex; align-items: center; justify-content: center; font-size: 10px; color: #71717a; }
     .cmp-info { padding: 6px; display: flex; flex-direction: column; gap: 2px; font-size: 10.5px; }
-    .order-chips { display: flex; flex-wrap: wrap; gap: 4px; }
-    .order-chip {
-      display: inline-flex;
-      align-items: center;
-      gap: 3px;
-      background: #1c1c26;
-      border: 1px solid #303040;
-      border-radius: 999px;
-      padding: 2px 5px;
-      font-size: 10.5px;
-      color: #f4f4f5;
-      cursor: grab;
-      user-select: none;
-      touch-action: none;
-    }
-    .order-chip.is-dragging { cursor: grabbing; position: relative; z-index: 2; border-color: #a78bfa; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35); }
-    .chip-arrow {
-      background: transparent;
-      border: none;
-      color: #a78bfa;
-      cursor: pointer;
-      padding: 0 2px;
-      font-size: 11px;
-      line-height: 1;
-    }
-    .chip-arrow:disabled { opacity: 0.25; cursor: default; }
-    .chip-arrow:not(:disabled):hover { color: #fde047; }
-    .in-popout .tier-btn.btn.sm { min-width: 32px; padding: 5px 8px; }
-    .in-popout .score-row .btn.sm { min-width: 0; padding: 5px 2px; }
     .in-popout .tag-pill { font-size: 12px; padding: 4px 10px; }
     .in-popout input[type="text"].tag-input { width: 90px; font-size: 12px; padding: 4px 8px; }
     .in-popout .library-grid { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; }
-    .in-popout .preview-canvas { width: auto; max-width: min(100%, 780px); max-height: max(420px, calc(100vh - 260px)); }
-    .rate-layout, .crop-layout { display: flex; flex-direction: column; gap: 10px; }
-    .rate-photo-col, .rate-ctrl-col { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
-    .filter-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-    .sessions-grid { display: flex; flex-direction: column; gap: 8px; }
-    .crop-canvas { max-width: 100%; height: auto; }
     @media (min-width: 720px) {
-      .in-popout .split.export-split { grid-template-columns: minmax(320px, 440px) minmax(0, 1fr); }
-      .in-popout .rate-layout {
-        display: grid;
-        grid-template-columns: minmax(280px, 5fr) minmax(300px, 6fr);
-        gap: 18px;
-        align-items: start;
-      }
-      .in-popout .rate-photo { height: 64vh; max-height: 68vh; object-fit: contain; width: 100%; }
-      .in-popout .crop-layout {
-        display: grid;
-        grid-template-columns: minmax(0, auto) minmax(220px, 1fr);
-        gap: 18px;
-        align-items: center;
-        width: 100%;
-      }
       .in-popout .cmp-heads { position: sticky; top: 0; z-index: 2; }
       .in-popout .cmp-hdr { background: #1c1c26; }
       .in-popout .kpi-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
     }
     @media (min-width: 980px) {
-      .in-popout .filter-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
       .in-popout .stats-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; }
-    }
-    @media (min-width: 1100px) {
-      .in-popout .sessions-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; }
-    }
-    @media (min-width: 1550px) {
-      .in-popout .sessions-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-    }
-    .drawer.look:has(.rate-card) .status-log { max-height: 26px; }
-    .drawer.look .tag-dropdown-menu { box-shadow: 0 8px 20px rgba(0, 0, 0, 0.25); }
-    .drawer.look .tag-dropdown-btn { color: var(--k-ink); background: var(--k-btn); }
-    .drawer.look .tag-dropdown-item { color: var(--k-ink); }
-    .drawer.look .tag-dropdown-item:hover { background: var(--k-btn); color: var(--k-ink); }
-    .drawer.look .export-divider { background: var(--k-line); }
-    .drawer.look :is(.preview-canvas, .crop-canvas) { border-color: var(--k-line); border-radius: var(--k-radius); }
-    .drawer.look .delta-pill.delta-up { color: var(--k-ok); }
-    .drawer.look .delta-pill.delta-down { color: var(--k-err); }
-    .drawer.look .stat-bar-track { background: var(--k-photo); border-radius: var(--k-radius); }
-    .drawer.look .stat-bar-fill { background: var(--k-accent); border-radius: var(--k-radius); }
-    .drawer.look .stat-row-btn:hover { background: transparent; border-color: var(--k-edge); }
-    .drawer.look .stat-row-btn.active { background: var(--k-btn); border-color: var(--k-edge); }
-    .drawer.look-lookbook .tag-pill { background: transparent; padding-left: 0; padding-right: 8px; }
-    .drawer.look-lookbook .tag-pill:hover { border-color: transparent; text-decoration: underline; }
-    .drawer.look-lookbook .tag-pill.selected { background: transparent; color: var(--k-ink); font-weight: 700; text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 3px; }
-    .drawer.look-lookbook .kpi-val { font: 400 23px/1.2 "KFR Bodoni Text", ${FONT_STACK}; }
-    .drawer.look-photocard .tag-pill { border-radius: 999px; }
-    .drawer.look-photocard .member-card.tier-S .thumb-box { background: var(--k-foil); }
-    .drawer.look-photocard .member-card.tier-A .thumb-box { background: var(--k-silver); }
-    .drawer.look-photocard .tier-btn-S.active { background: var(--k-foil); color: #23345f; outline: 2px solid var(--k-accent); }
-    .drawer.look-photocard .tier-btn-A.active { background: var(--k-silver); color: #23345f; outline: 2px solid var(--k-accent); }
-    .drawer.look-musicshow .kpi-val { font: italic 900 26px/1.1 var(--k-display); color: #ffe14a; }
-    .drawer.look-musicshow :is(.tag-pill.selected, .cmp-chip.active) { background: #ffffff; color: #1a2ec4; }
-    .drawer.look-musicshow .tier-btn.active { background: #ffe14a; color: #141c5e; }
-    .drawer.look .rate-card { background: transparent; border: 0; padding: 0; gap: 12px; }
-    .rate-members { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(76px, 120px); gap: 8px; margin: -4px; padding: 4px; overflow-x: auto; scrollbar-width: thin; }
-    .rate-thumb { min-width: 0; padding: 0; border: 0; cursor: pointer; background: var(--k-btn); color: var(--k-ink); font: 600 12px/1.3 var(--k-text); text-align: left; }
-    .rate-thumb-label { display: flex; justify-content: space-between; gap: 4px; padding: 3px 5px 4px; }
-    .rate-thumb-label > :first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-    .rate-crop { display: block; position: relative; overflow: hidden; width: 100%; padding: 0; border: 0; background: var(--k-photo); color: var(--k-sub); font: 500 12px var(--k-text); }
-    .rate-crop img { position: absolute; display: block; max-width: none; }
-    .rate-crop .rate-empty { position: absolute; inset: 0; }
-    .rate-stage { position: relative; }
-    .rate-stage .rate-crop { cursor: zoom-in; aspect-ratio: var(--shape); }
-    .rate-stage .rate-crop.is-full { cursor: zoom-out; }
-    .rate-stage-score:empty { display: none; }
-    .drawer.look .rate-ctrl-col { display: flex; flex-direction: column; gap: 9px; min-width: 0; }
-    .rate-scores, .rate-tiers { display: grid; gap: 5px; }
-    .rate-scores { grid-template-columns: repeat(10, minmax(0, 1fr)); }
-    .rate-tiers { grid-template-columns: repeat(6, minmax(0, 1fr)); }
-    .drawer.look :is(.rate-scores, .rate-tiers) .btn { min-width: 0; height: 40px; padding: 0; font-size: 16px; }
-    .drawer.look .rate-nav .btn { height: 38px; padding: 0 9px; font-size: 13px; }
-    .drawer.look .rate-nav .primary { flex: 1; }
-    .drawer.look .rate-note { height: 40px; }
-    .look-lookbook .rate-stage-wrap { display: grid; grid-template-columns: minmax(0, 1fr) 78px; gap: 4px; }
-    .look-lookbook .rate-side { position: relative; }
-    .look-lookbook .rate-members { position: absolute; inset: 0; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; overflow: hidden auto; }
-    .look-lookbook .rate-thumb { flex: 0 0 auto; background: transparent; }
-    .look-lookbook .rate-thumb.active .rate-crop { box-shadow: 0 3px 0 var(--k-accent); }
-    .look-lookbook .rate-thumb-label { padding: 4px 0 2px; }
-    .look-lookbook .rate-stage-name { display: block; margin-top: 8px; font: 400 36px/1.1 var(--k-display); letter-spacing: -0.02em; }
-    .look-lookbook .rate-stage-score { font: 400 84px/0.9 var(--k-display); letter-spacing: -0.04em; color: var(--k-accent); }
-    .look-lookbook .rate-headline { display: flex; align-items: flex-end; justify-content: space-between; gap: 14px; }
-    .look-lookbook .rate-headline .rate-tiers { flex: 1; max-width: 290px; gap: 2px; margin-left: auto; }
-    .drawer.look-lookbook .rate-tiers .btn { background: transparent; font: 400 20px/1 "KFR Bodoni Text", ${FONT_STACK}; }
-    .drawer.look-lookbook .rate-tiers .btn.active { background: var(--k-strong); color: var(--k-on-strong); }
-    .look-lookbook .rate-scores { gap: 0; border-top: 1px solid var(--k-ink); }
-    .drawer.look-lookbook .rate-scores .btn:not(.active) { background: transparent; }
-    .drawer.look-lookbook .rate-note { border-width: 0 0 1px; padding-left: 0; }
-    .look-photocard .rate-members { gap: 9px; }
-    .look-photocard .rate-thumb { padding: 5px; border-radius: 11px; background: #ffffff; color: #23345f; font-weight: 400; }
-    .look-photocard .rate-thumb.tier-S { background: var(--k-foil); }
-    .look-photocard .rate-thumb.tier-A { background: var(--k-silver); }
-    .look-photocard .rate-thumb.active { outline: 3px solid var(--k-accent); }
-    .look-photocard .rate-thumb .rate-crop { border-radius: 7px; }
-    .look-photocard .rate-thumb-label { padding: 3px 1px 0; }
-    .look-photocard .rate-stage {
-      margin: 16px auto 8px; padding: 11px 11px 0; border-radius: 17px; background: #ffffff; color: #23345f; transform: rotate(-1.5deg);
-      box-shadow: 0 12px 24px rgba(20, 30, 70, 0.28);
-    }
-    .look-photocard .rate-stage.tier-S { background: var(--k-foil); }
-    .look-photocard .rate-stage.tier-A { background: var(--k-silver); }
-    .look-photocard .rate-stage .rate-crop { border-radius: 10px; }
-    .look-photocard .rate-stage-name { display: block; text-align: center; font: 400 46px/52px var(--k-display); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-    .look-photocard .rate-stage-score { position: absolute; right: -16px; top: -16px; width: 96px; height: 96px; transform: rotate(9deg); font: 400 31px/84px var(--k-text); text-align: center; color: #ffffff; pointer-events: none; }
-    .look-photocard .rate-stage-score svg { position: absolute; inset: 0; z-index: -1; overflow: visible; }
-    .drawer.look-photocard .rate-note { font: 400 23px/1 var(--k-display); }
-    .look-musicshow .rate-stage { margin: -12px -12px 0; }
-    .look-musicshow .rate-stage .rate-crop { clip-path: polygon(0 0, 100% 0, 100% 93%, 0 100%); }
-    .look-musicshow .rate-stage::after { content: ''; position: absolute; left: 0; right: 0; top: 0; aspect-ratio: var(--shape); background: var(--k-accent); clip-path: polygon(0 98%, 100% 91%, 100% 93%, 0 100%); pointer-events: none; }
-    .look-musicshow .rate-headline { display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; margin-top: -8px; padding: 0 14px; position: relative; z-index: 1; pointer-events: none; min-height: 74px; }
-    .look-musicshow .rate-stage-name { font: italic 900 44px/1 var(--k-display); min-width: 0; overflow: hidden; text-overflow: ellipsis; padding-right: 4px; }
-    .look-musicshow .rate-stage-score { font: italic 900 92px/0.8 var(--k-display); letter-spacing: -0.03em; color: #ffe14a; padding-right: 6px; }
-    .look-musicshow .rate-scores { align-items: end; height: 66px; padding: 0 5px; }
-    .drawer.look-musicshow .rate-scores .btn { height: calc(28px + var(--n) * 3.8px); transform: skewX(-9deg); font-size: 18px; background: var(--k-btn); color: var(--k-ink); }
-    .drawer.look-musicshow .rate-scores .btn.on { background: var(--k-accent); color: var(--k-on-accent); }
-    .look-musicshow .rate-tiers { padding: 0 5px; }
-    .drawer.look-musicshow .rate-tiers .btn { transform: skewX(-9deg); font: italic 900 20px/1 var(--k-display); }
-    .drawer.look-musicshow .rate-tiers .btn.active { background: #ffe14a; color: #141c5e; }
-    .drawer.look-musicshow .rate-nav .primary { font: italic 900 19px/1 var(--k-display); }
-    .look-musicshow .rate-thumb { font: 700 15px/1.2 var(--k-display); }
-    .look-musicshow .rate-thumb.active { background: #ffffff; color: #1a2ec4; }
-    .rate-stage { --tall: 42vh; }
-    .look-photocard .rate-stage { width: min(82%, calc(var(--tall) * 0.7 + 22px)); }
-    .look-musicshow .rate-stage { width: auto; }
-    @media (min-width: 721px) {
-      .in-popout.look .rate-layout { grid-template-columns: minmax(0, 5fr) minmax(0, 6fr); gap: 28px; }
-      .in-popout.look .rate-stage { --tall: calc(100vh - 330px); }
-      .in-popout.look-photocard .rate-stage { --tall: calc(100vh - 430px); }
-      .in-popout.look-lookbook .rate-stage-wrap { width: min(100%, calc((100vh - 230px) * 0.8 + 82px)); }
-      .in-popout.look-musicshow .rate-stage { margin: 0; width: min(100%, calc(100vh - 290px)); }
-      .in-popout.look-musicshow .rate-headline { margin-left: 0; }
-    }
-
-    /* Seven tabs on a phone */
-    @media (max-width: 480px) {
-      .drawer.in-popout .tab-btn { font-size: 12px; padding: 12px 2px; min-width: 0; }
-      .drawer.in-popout .tabs { grid-auto-columns: auto; justify-content: space-between; padding: 0 6px; }
     }
 
     /* ---- Captures page. Each layout sets its own colors, whatever the panel's look ---- */
@@ -5899,6 +5822,358 @@
       .cap-musicshow .cap-pair { grid-template-columns: 96px minmax(0, 1fr) minmax(0, 1fr) 96px; grid-template-areas: "p n n q" "p b c q"; gap: 4px 12px; }
       .cap-musicshow .cap-pair > .cap-photo { height: 150px; }
     }
+
+    /* The neutral look on these pages */
+    .drawer.look .kpi-val { color: var(--k-ink); }
+    .drawer.look :is(.kpi-lbl, .stat-num, .cmp-empty) { color: var(--k-sub); }
+    .drawer.look :is(.kpi-card, .cmp-hdr, .cmp-tile, .best-tile, .library-item) {
+      background: var(--k-surface); color: var(--k-ink); border-color: var(--k-line); border-radius: var(--k-radius); box-shadow: none;
+    }
+    .drawer.look :is(.tag-pill, .cmp-chip) { background: var(--k-btn); color: var(--k-ink); border-color: transparent; border-radius: var(--k-radius); }
+    .drawer.look :is(.tag-pill, .cmp-chip, .library-item, .kpi-card):hover { border-color: var(--k-edge); }
+    .drawer.look :is(.tag-pill.selected, .cmp-chip.active) {
+      background: var(--k-accent); color: var(--k-on-accent); border-color: transparent; border-radius: var(--k-radius);
+    }
+    .drawer.look :is(.best-thumb, .cmp-thumb, .library-item img) { background: var(--k-photo); color: var(--k-sub); border-color: var(--k-line); }
+    .drawer.look .delta-pill.delta-up { color: var(--k-ok); }
+    .drawer.look .delta-pill.delta-down { color: var(--k-err); }
+    .drawer.look :is(.tier-pill, .delta-pill) { background: var(--k-btn); color: var(--k-ink); border: 1px solid var(--k-edge); }
+
+
+    /* ---- The app's own look, and its screens. Neutral greys, so the pictures set the colors ---- */
+    .drawer.fr {
+      --k-bg: #161616; --k-surface: #1d1d1d; --k-field: #262626; --k-btn: #2e2e2e; --k-line: #333333; --k-edge: #777777;
+      --k-ink: #f0f0f0; --k-sub: #a3a3a3; --k-accent: #f0f0f0; --k-on-accent: #161616; --k-strong: #f0f0f0; --k-on-strong: #161616;
+      --k-ok: #86d9a5; --k-warn: #ecca66; --k-err: #ff9d8f; --k-photo: #0e0e0e;
+      --k-radius: 7px; --k-text: Geist, system-ui, "Segoe UI", sans-serif; --k-display: Geist, system-ui, "Segoe UI", sans-serif;
+      --bg: #161616; --up: #212121; --up2: #2e2e2e; --line: #333333; --ink: #f0f0f0; --sub: #a3a3a3;
+      color-scheme: dark; display: flex; flex-direction: column; overflow: hidden; background: var(--bg); color: var(--ink);
+      font: 500 14px/1.4 var(--k-text); font-variant-numeric: tabular-nums; zoom: 1;
+    }
+    .fr :is([hidden], .hidden) { display: none !important; }
+    .fr :is(.fr-head, .fr-screen, .fr-keys, .fr-menu, .fr-dialog), .fr :is(.fr-head, .fr-screen, .fr-keys, .fr-menu, .fr-dialog) * { box-sizing: border-box; min-width: 0; }
+    /* :where keeps these weak, so each screen can change them */
+    :where(.fr :is(.fr-head, .fr-screen, .fr-keys, .fr-menu, .fr-dialog)) {
+      button, input, select { font: inherit; color: inherit; }
+      button { border: 0; background: var(--up); border-radius: 7px; padding: 0 12px; min-height: 34px; cursor: pointer; }
+      button:hover { background: var(--up2); }
+      button:disabled { opacity: 0.38; cursor: default; }
+      button.go { background: var(--ink); color: #161616; font-weight: 600; }
+      button.go:hover { background: #ffffff; }
+      button.go kbd { background: #0000001f; color: #161616; }
+      button.flat { background: none; color: var(--sub); }
+      button.flat:not(:disabled):hover { color: var(--ink); background: var(--up); }
+      button.danger { color: #ff9d8f; }
+      button[aria-pressed="true"] { background: #3a3a3a; color: #ffffff; }
+      :focus-visible { outline: 2px solid #ffffff; outline-offset: 2px; }
+      kbd { font: 600 12px/1 var(--k-text); background: var(--up2); border-radius: 4px; padding: 4px 6px; display: inline-block; color: var(--ink); }
+      h1, h2, h3, p { margin: 0; font-weight: 600; line-height: 1.2; }
+      p { font-weight: 500; line-height: 1.4; }
+      h1 { font-size: 26px; letter-spacing: -0.02em; }
+      h2 { font-size: 18px; }
+      h3 { font-size: 13px; color: var(--sub); font-weight: 500; }
+      img { display: block; max-width: 100%; }
+      .sub { color: var(--sub); font-weight: 500; }
+      .row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+      .push { margin-left: auto; }
+      input[type="text"], select { min-height: 36px; background: #262626; border: 0; border-radius: 7px; padding: 0 10px; width: 100%; }
+      select { width: auto; max-width: 100%; cursor: pointer; }
+      ::placeholder { color: var(--sub); opacity: 1; }
+      input[type="range"] { accent-color: #ffffff; width: 120px; }
+      .field { display: grid; gap: 5px; color: var(--sub); font-size: 13px; }
+      .field :is(input, select) { color: var(--ink); font-size: 14px; width: 100%; }
+    }
+    .fr img:not([src]) { visibility: hidden; }
+    .fr .fr-wait { height: 100%; display: grid; place-content: center; text-align: center; color: var(--sub); padding: 20px; }
+
+    .fr-head { display: flex; align-items: center; gap: 12px; padding: 0 10px; height: 44px; flex: none; border-bottom: 1px solid #000000; }
+    .fr-head .fr-logo { font-weight: 700; background: none; padding: 0 6px; white-space: nowrap; flex: none; }
+    .fr-head .fr-logo em { font: 600 12px/1 var(--k-text); background: #ecca66; color: #161616; border-radius: 4px; padding: 3px 6px; margin-left: 8px; }
+    .fr-head .fr-what { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1 1 0; background: none; text-align: left; padding: 0 8px; }
+    .fr-head .fr-what:is(:hover, [aria-current]) { background: var(--up); }
+    .fr-steps { display: flex; gap: 2px; }
+    .fr-head .fr-steps button { background: none; color: var(--sub); min-height: 32px; white-space: nowrap; }
+    .fr-head .fr-steps button:hover { color: var(--ink); }
+    .fr-head .fr-steps [aria-current] { background: var(--up2); color: #ffffff; }
+    .fr-steps span { margin-left: 6px; opacity: 0.75; }
+    .fr-tools { flex: 1 1 0; display: flex; gap: 2px; justify-content: flex-end; white-space: nowrap; }
+    .fr-screen { flex: 1; min-height: 0; overflow: auto; scrollbar-color: #555555 transparent; }
+    .fr-keys { flex: none; height: 32px; display: flex; align-items: center; gap: 2px; padding: 0 8px; border-top: 1px solid #000000; overflow-x: auto; scrollbar-width: none; }
+    .fr-keys > :is(button, span) { flex: none; background: none; min-height: 26px; padding: 0 8px; color: var(--sub); font-size: 13px; white-space: nowrap; display: flex; gap: 6px; align-items: center; }
+    .fr-keys > button:hover { color: #ffffff; }
+    .fr .banner { flex: none; margin: 0; border-radius: 0; font-size: 14px; }
+
+    .shot { position: relative; overflow: hidden; min-height: 0; height: 100%; background: #0e0e0e; }
+    .shot > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; cursor: zoom-in; user-select: none; }
+    .shot.zoom > img { cursor: zoom-out; transform: scale(2.2); }
+    .shot .label { position: absolute; left: 12px; top: 12px; padding: 6px 11px; border-radius: 6px; color: #161616; background: var(--c); font-weight: 600; font-size: 15px; pointer-events: none; }
+    .shot .starred { position: absolute; right: 12px; top: 12px; padding: 6px 11px; border-radius: 6px; background: #ffffff; color: #161616; font-weight: 600; pointer-events: none; }
+    .shot .shots { position: absolute; left: 12px; bottom: 12px; display: flex; gap: 10px; align-items: center; background: #161616e6; border-radius: 7px; padding: 5px 10px; font-size: 13px; pointer-events: none; }
+
+    /* Sort */
+    .sort { height: 100%; display: grid; grid-template: minmax(0, 1fr) 64px / minmax(0, 1fr) 190px; }
+    .dock { display: flex; flex-direction: column; gap: 4px; padding: 8px; overflow: auto; scrollbar-width: thin; scrollbar-color: #555555 transparent; }
+    .dock .who { display: grid; grid-template-columns: 26px 1fr auto; gap: 9px; align-items: center; min-height: 52px; padding: 0 10px 0 8px; text-align: left; flex: none; }
+    .dock.many .who { min-height: 40px; }
+    .dock .who kbd { background: var(--c); color: #161616; font-size: 14px; padding: 7px 0; text-align: center; }
+    .dock .who b { font-weight: 600; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .dock .who span { color: var(--sub); }
+    .dock .who.hit { animation: fr-hit 0.4s; }
+    @keyframes fr-hit { 0% { background: var(--c); color: #161616; } }
+    .dock .who.over { background: var(--c); color: #161616; }
+    .dock .who.small { min-height: 40px; }
+    .dock hr { border: 0; border-top: 1px solid var(--line); width: 100%; margin: 6px 0; flex: none; }
+    .dock > .flat { text-align: left; flex: none; }
+    .fr .tog { display: flex; justify-content: space-between; align-items: center; min-height: 36px; text-align: left; width: 100%; background: none; flex: none; }
+    .tog i { width: 30px; height: 18px; border-radius: 9px; background: #555555; position: relative; flex: none; }
+    .tog i::after { content: ""; position: absolute; left: 2px; top: 2px; width: 14px; height: 14px; border-radius: 50%; background: #ffffff; transition: translate 0.12s; }
+    .tog[aria-checked="true"] i { background: #4b8bf5; }
+    .tog[aria-checked="true"] i::after { translate: 12px; }
+    .strip { grid-column: 1 / -1; position: relative; display: flex; align-items: center; overflow-x: auto; padding: 6px 8px; scrollbar-width: none; border-top: 1px solid #000000; }
+    .strip button { flex: none; width: 84px; height: 48px; min-height: 0 !important; padding: 0 !important; border-radius: 3px !important; overflow: hidden; position: relative; margin-right: 2px; }
+    .strip button.gap { margin-left: 9px; }
+    .strip img { width: 100%; height: 100%; object-fit: cover; }
+    .strip .blur img { filter: brightness(0.6); }
+    .strip .done img { opacity: 0.35; }
+    .strip .done::after { content: ""; position: absolute; inset: auto 0 0; height: 4px; background: var(--c); }
+    .strip .in { box-shadow: 0 0 0 2px #9a9a9a; }
+    .strip .in img { opacity: 1; }
+    .strip [aria-current] { box-shadow: 0 0 0 3px #ffffff; z-index: 1; }
+    :is(.strip, .gridv) .st { position: absolute; right: 2px; top: 2px; background: #ffffff; color: #161616; border-radius: 3px; font-size: 12px; line-height: 1; padding: 3px 5px; font-weight: 600; }
+    .strip .st:empty { display: none; }
+    .finish { height: 100%; display: grid; gap: 18px; place-content: center; justify-items: center; text-align: center; padding: 20px; }
+    .finish h1 { font-size: 34px !important; }
+    .piles { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; }
+    .piles button::before { content: ""; display: inline-block; width: 10px; height: 10px; border-radius: 50%; background: var(--c); margin-right: 8px; }
+    .gbox { display: grid; grid-template-rows: auto minmax(0, 1fr); height: 100%; min-height: 0; }
+    .gbox .gbar { padding: 6px 8px; gap: 3px; }
+    .gbox .gbar button { min-height: 30px; background: none; color: var(--sub); padding: 0 9px; }
+    .gbox .gbar [aria-pressed="true"] { background: var(--up2); color: #ffffff; }
+    .gridv { overflow: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(var(--w), 100%), 1fr)); gap: 4px; align-content: start; grid-auto-rows: max-content; padding: 3px 8px; user-select: none; scrollbar-color: #555555 transparent; }
+    .fr .gridv button { padding: 0; position: relative; overflow: hidden; border-radius: 3px; aspect-ratio: 16 / 9; min-height: 0; }
+    .gridv img { width: 100%; height: 100%; object-fit: cover; }
+    .gridv [aria-pressed="true"] { box-shadow: 0 0 0 3px #ffffff; }
+    .gridv i { position: absolute; left: 6px; top: 6px; background: var(--c); color: #161616; border-radius: 4px; padding: 1px 7px; font-style: normal; font-size: 13px; font-weight: 600; }
+    .fr.is-full :is(.fr-head, .fr-keys, .dock, .strip, .rail) { display: none; }
+    .fr.is-full :is(.sort, .rate) { display: block; }
+
+    /* Rate */
+    .rate { height: 100%; display: grid; grid-template: minmax(0, 1fr) 64px / minmax(0, 1fr) 300px; }
+    .rate .strip { grid-column: 1; }
+    .views { display: grid; height: 100%; min-height: 0; gap: 4px; grid-template-columns: repeat(var(--k), minmax(0, 1fr)); }
+    .views.two .shot > img { object-fit: cover; cursor: default; }
+    .views.all { overflow: auto; grid-auto-rows: min-content; scrollbar-color: #555555 transparent; }
+    .views.all .shot { height: auto; aspect-ratio: 16 / 9; }
+    .views.all .shot > img { cursor: pointer; }
+    .acts { position: absolute; left: 12px; bottom: 12px; display: flex; gap: 5px; }
+    .fr .acts button { background: #161616e6; }
+    .fr .acts .on { background: #ffffff; color: #161616; }
+    .fr .acts .on kbd { background: #00000022; color: #161616; }
+    .rate .shot .shots { left: auto; right: 12px; }
+    .rail { grid-row: 1 / 3; grid-column: 2; overflow: auto; padding: 12px; display: flex; flex-direction: column; gap: 16px; scrollbar-width: thin; scrollbar-color: #555555 transparent; }
+    .rail > * { flex: none; }
+    .board { display: grid; gap: 2px; }
+    .fr .board button { display: grid; grid-template-columns: 52px 1fr auto; gap: 10px; align-items: center; padding: 4px 10px 4px 4px; text-align: left; background: none; min-height: 40px; }
+    .fr .board :is(button:hover, [aria-current]) { background: var(--up2); }
+    .board :is(img, .noimg) { width: 52px; height: 34px; object-fit: cover; border-radius: 4px; background: #0e0e0e; }
+    .board b { font-weight: 600; }
+    .board .s { font-size: 17px; font-weight: 600; }
+    .now { display: flex; align-items: baseline; gap: 4px; }
+    .now .s { margin-left: auto; font-size: 44px; font-weight: 600; letter-spacing: -0.03em; line-height: 1; white-space: nowrap; }
+    .now .s small { font-size: 18px; letter-spacing: 0; color: var(--sub); margin-right: 10px; }
+    .now .s .sub { font-size: 16px; letter-spacing: 0; }
+    .fr .now .heart { background: none; font-size: 20px; padding: 0 8px; color: var(--sub); }
+    .fr .now .heart.on { color: #ff6b7d; }
+    .scale { position: relative; height: 60px; cursor: pointer; touch-action: none; margin: 0 6px; user-select: none; }
+    .scale u { position: absolute; left: 0; right: 0; top: 20px; height: 10px; border-radius: 5px; background: var(--up2); overflow: hidden; }
+    .scale u::after { content: ""; position: absolute; inset: 0 auto 0 0; width: var(--v); background: var(--c); }
+    .scale em { position: absolute; top: 8px; translate: -50% 0; width: 4px; height: 9px; border-radius: 2px; background: var(--c); }
+    .scale s { position: absolute; left: var(--v); top: 14px; width: 22px; height: 22px; translate: -50% 0; border-radius: 50%; background: #ffffff; }
+    .scale small { position: absolute; top: 40px; translate: -50% 0; color: var(--sub); font-size: 13px; }
+    .tags { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+    .fr .tags :is(button, input) { min-height: 32px; text-align: left; padding: 0 8px; display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 13px; line-height: 1.15; }
+    .fr .tags [aria-pressed="true"] { background: #ffffff; color: #161616; }
+    .fr .tags [aria-pressed="true"] kbd { background: #00000022; color: #161616; }
+    .fr .tags kbd { padding: 3px 5px; }
+    .fr .rail input.note { min-height: 38px; font-size: 16px; }
+    .seg { display: flex; background: var(--up); border-radius: 7px; padding: 2px; }
+    .seg.wrap { flex-wrap: wrap; }
+    .fr .seg button { flex: 1 1 auto; font-size: 13px; white-space: nowrap; background: none; min-height: 30px; padding: 0 8px; color: var(--sub); }
+    .fr .seg button:hover { color: var(--ink); }
+    .fr .seg [aria-pressed="true"] { background: #444444; color: #ffffff; }
+
+    /* Card */
+    .cardv { height: 100%; display: grid; grid-template-columns: 158px minmax(0, 1fr) 300px; }
+    .vers { overflow: auto; padding: 12px; display: grid; gap: 14px; align-content: start; grid-auto-rows: max-content; scrollbar-width: thin; scrollbar-color: #555555 transparent; }
+    .fr .vers button { padding: 0; background: none; display: grid; gap: 7px; color: var(--sub); font-size: 13px; line-height: 1.25; min-height: 0; text-align: left; width: 100%; }
+    .fr .vers button:hover { color: var(--ink); }
+    .fr .vers [aria-pressed="true"] { color: #ffffff; }
+    .mini { display: block; min-height: 60px; background: var(--up); border-radius: 2px; }
+    .mini canvas { display: block; width: 100%; max-height: 320px; object-fit: contain; }
+    .vers [aria-pressed="true"] .mini { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px #ffffff; }
+    .vers .own { display: grid; grid-template-columns: 1fr auto; align-items: end; }
+    .fr .vers .own .flat { width: auto; padding: 0 6px; min-height: 26px; }
+    .prev { container-type: size; margin: 12px; display: grid; place-items: center; }
+    .sheet { position: relative; width: min(100cqw, calc(100cqh * var(--w) / var(--h))); aspect-ratio: var(--w) / var(--h); }
+    .prev.is-tall { overflow: auto; place-items: start center; scrollbar-color: #555555 transparent; }
+    .prev.is-tall .sheet { width: min(100cqw, 900px); }
+    .sheet canvas { display: block; width: 100%; height: 100%; }
+    .fr .sheet .spot { position: absolute; padding: 0; min-height: 0; background: none; border-radius: 0; cursor: grab; touch-action: none; }
+    .fr .sheet .spot:hover { box-shadow: inset 0 0 0 2px #ffffff, inset 0 0 0 3px #00000088; }
+    .fr .sheet .spot:active { cursor: grabbing; }
+    .fr .sheet .spot.sel { box-shadow: inset 0 0 0 4px #ffffff, inset 0 0 0 6px #000000; }
+    .opts { overflow: auto; padding: 12px; display: flex; flex-direction: column; gap: 18px; scrollbar-width: thin; scrollbar-color: #555555 transparent; }
+    .opts > * { flex: none; }
+    .fr .opts h3 { margin-bottom: 7px; }
+    .opts .arr + .seg, .opts .seg + .seg { margin-top: 5px; }
+    .arr { display: grid; grid-template-columns: repeat(4, 1fr); gap: 4px; }
+    .fr .arr button { display: grid; gap: 7px; justify-items: center; padding: 8px 2px; font-size: 13px; line-height: 1.15; align-content: start; color: var(--sub); }
+    .fr .arr [aria-pressed="true"] { color: #ffffff; }
+    .arr svg { width: 30px; height: 36px; fill: currentColor; }
+    .swap { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; max-height: 300px; overflow: auto; margin: 9px 0; padding: 2px; scrollbar-width: thin; }
+    .fr .swap button { padding: 0; overflow: hidden; position: relative; min-height: 0; aspect-ratio: 4 / 3; border-radius: 4px; }
+    .swap img { width: 100%; height: 100%; object-fit: cover; }
+    .swap .on img { opacity: 0.35; }
+    .swap .cur img { opacity: 1; }
+    .swap .cur { box-shadow: 0 0 0 2px #ffffff; }
+    .swap i { position: absolute; left: 3px; top: 3px; font-style: normal; font-size: 12px; background: #ffffff; color: #161616; border-radius: 3px; padding: 1px 5px; font-weight: 600; }
+    .opts .toggles, .opts .fold { display: grid; gap: 4px; }
+    .opts .fold { padding-top: 10px; gap: 8px; }
+    .opts .fold .tog { min-height: 30px; }
+    .opts summary { cursor: pointer; color: var(--sub); font-size: 14px; }
+    .opts summary:hover, .opts [open] > summary { color: var(--ink); }
+    .opts details + details { margin-top: -8px; }
+    .opts .folder-row { display: grid; gap: 8px; }
+    .order { display: flex; flex-wrap: wrap; gap: 4px; }
+    .order div { background: var(--up2); border-radius: 6px; padding: 5px 10px; cursor: grab; touch-action: none; user-select: none; box-shadow: inset 0 -3px 0 var(--c); }
+    .order .is-dragging { cursor: grabbing; position: relative; z-index: 2; background: #444444; }
+    .finals { margin-top: auto; position: sticky; bottom: -12px; padding: 10px 0 12px; background: var(--bg); display: grid; gap: 6px; }
+    .fr .finals button { min-height: 40px; }
+
+    /* Home */
+    .home { display: grid; gap: 26px; padding: 16px 20px 40px; max-width: 1500px; margin: auto; align-content: start; }
+    .home .new { display: grid; grid-template-columns: minmax(0, 340px) minmax(0, 1fr) auto; gap: 22px; align-items: center; background: var(--up); border-radius: 10px; overflow: hidden; padding-right: 22px; }
+    .home .open { padding: 0; border-radius: 0; background: none; min-height: 0; }
+    .home .new img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; }
+    .home .new > div { display: grid; gap: 7px; }
+    .bar { height: 6px; border-radius: 3px; background: #444444; overflow: hidden; max-width: 360px; margin-top: 6px; }
+    .bar i { display: block; height: 100%; background: #ffffff; }
+    .shelf-head { display: grid; gap: 8px; }
+    .fr .shelf-head .search { width: 280px; }
+    .shelf { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 24px 14px; }
+    .shelf article { position: relative; }
+    .fr .shelf .open { display: grid; gap: 3px; width: 100%; text-align: left; align-content: start; line-height: 1.35; }
+    .fr .shelf .open:hover b { text-decoration: underline; text-underline-offset: 3px; }
+    .shelf b { font-weight: 600; font-size: 15px; }
+    .shelf .open > span { font-size: 13px; }
+    .shelf .todo { color: #ecca66; }
+    .cover { display: grid; grid-template-columns: repeat(auto-fit, minmax(0, 1fr)); grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 1px; border-radius: 6px; overflow: hidden; margin-bottom: 6px; aspect-ratio: 8 / 5; background: var(--up); }
+    .cover { grid-template-columns: none; }
+    .cover img { width: 100%; height: 100%; min-height: 0; object-fit: cover; }
+    .fr .shelf .more { position: absolute; right: 6px; top: 6px; background: #161616e6; padding: 0; width: 34px; opacity: 0; }
+    .shelf article:is(:hover, :focus-within) .more { opacity: 1; }
+    .shelf .pin { position: absolute; left: 6px; top: 6px; background: #ffffff; color: #161616; border-radius: 4px; padding: 2px 7px; font-size: 12px; font-weight: 600; pointer-events: none; }
+    .fr .fr-screen > .card { max-width: 560px; margin: 12vh auto; padding: 24px; gap: 14px; font-size: 16px; }
+    .fr .fr-screen > .card :is(.muted, .btn) { font-size: 14px; }
+
+    /* Details of a stage */
+    .details { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); gap: 32px 44px; padding: 24px 28px 48px; max-width: 1200px; margin: auto; align-items: start; }
+    .details section { display: grid; gap: 14px; }
+    .details .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .details h3 { margin-bottom: 7px !important; }
+    .people { display: grid; gap: 4px; }
+    .person { display: grid; grid-template-columns: 26px 38px minmax(90px, 1fr) auto auto auto auto; gap: 8px; align-items: center; }
+    .person kbd { background: var(--c) !important; color: #161616 !important; padding: 7px 0 !important; text-align: center; }
+    .person :is(img, .noimg) { width: 38px; height: 38px; object-fit: cover; border-radius: 5px; background: #0e0e0e; }
+    .fr .person button { padding: 0 8px; }
+    .person .sub { font-size: 13px; white-space: nowrap; }
+    .details > section > .go { justify-self: start; }
+
+    /* Toast, menu and dialogs */
+    .drawer.fr .toast-banner { position: fixed; left: 50%; top: 56px; bottom: auto; transform: none; translate: -50% 0; background: #ffffff; color: #161616; border: 0; border-radius: 7px; padding: 8px 14px; font: 600 14px/1.35 var(--k-text); opacity: 0; pointer-events: none; transition: opacity 0.12s; max-width: min(90vw, 620px); z-index: 60; box-shadow: 0 6px 20px #00000066; }
+    .drawer.fr .toast-banner.show { opacity: 1; }
+    .drawer.fr .toast-banner.toast-err { background: #ffb8ad; }
+    .drawer.fr .toast-banner.toast-warn { background: #f5dd92; }
+    .fr-menu { position: fixed; background: #262626; border: 1px solid #444444; border-radius: 9px; padding: 5px; display: grid; min-width: 210px; box-shadow: 0 10px 30px #000000aa; z-index: 50; }
+    .fr-menu p { padding: 6px 12px; }
+    .fr .fr-menu button { background: none; display: flex; justify-content: space-between; align-items: center; text-align: left; gap: 20px; }
+    .fr .fr-menu button:hover { background: #3a3a3a; }
+    .fr .fr-menu kbd { background: var(--c, #3a3a3a); color: var(--k, #f0f0f0); }
+    .fr-dialog { background: #212121; color: var(--ink); border: 1px solid #444444; border-radius: 12px; padding: 22px; width: min(900px, 92vw); max-height: 88vh; font: 500 14px/1.4 var(--k-text); }
+    .fr-dialog::backdrop { background: #000000aa; }
+    .fr-ask { width: min(420px, 92vw); }
+    .fr-ask p { margin: 10px 0 18px !important; }
+    .fr-helpgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 18px 32px; margin: 18px 0; }
+    .fr-dialog dl { display: grid; grid-template-columns: 118px 1fr; gap: 6px 12px; margin: 9px 0 0; }
+    .fr-dialog dd { margin: 0; }
+    .fr-dialog dt { color: var(--sub); }
+    .fr-find { padding: 8px; margin-top: 14vh; width: min(520px, 92vw); }
+    .drawer.fr .fr-find input.fr-findbox { min-height: 44px; font-size: 17px; background: none; border: 0; outline: none; }
+    .fr-found { display: grid; max-height: 46vh; overflow: auto; border-top: 1px solid #444444; padding-top: 6px; scrollbar-width: thin; }
+    .fr .fr-found button { background: none; display: flex; justify-content: space-between; align-items: center; text-align: left; min-height: 38px; flex: none; }
+    .fr .fr-found button.on { background: #3a3a3a; }
+    .fr-found p { padding: 12px; }
+
+    /* The pages that share the script's panel */
+    .drawer.fr .body.fr-page { font: 500 14px/1.45 var(--k-text); padding: 20px; gap: 16px; scrollbar-color: #555555 transparent; }
+    .drawer.fr .fr-page :is(.btn, .btn.sm, .cmp-chip, .tag-pill) { min-height: 34px; padding: 0 12px; font: 500 14px/1.2 var(--k-text); display: inline-flex; align-items: center; border-radius: 7px; }
+    .drawer.fr .fr-page :is(.btn.active, .cmp-chip.active) { background: #ffffff; color: #161616; }
+    .drawer.fr .fr-page :is(input[type="text"], input[type="number"], select) { min-height: 36px; font: 500 14px/1.2 var(--k-text); border-color: transparent; border-radius: 7px; padding: 0 10px; }
+    .drawer.fr .fr-page :is(.muted, label.field, .library-item, .stat-head, .stat-num, .cmp-info, .cmp-hdr, .best-tile, .tier-pill, .delta-pill) { font-size: 13px; font-family: var(--k-text); }
+    .drawer.fr .fr-page .kpi-lbl { font-size: 13px; text-transform: none; letter-spacing: 0; font-weight: 500; }
+    .drawer.fr .fr-page .kpi-val { font-size: 24px; font-weight: 600; }
+    .drawer.fr .fr-page :is(.card, .kpi-card, .member-card) { border: 0; padding: 16px; gap: 12px; border-radius: 10px; }
+    .drawer.fr .fr-page .card > strong { font-size: 16px; font-weight: 600; }
+    .drawer.fr .cap { margin: -20px; }
+    /* Messages show at the top instead */
+    .drawer.fr .status-log { display: none; }
+    .drawer.fr .kfr-details { padding: 12px 14px; font-size: 14px; border: 0; }
+    .drawer.fr .kfr-details :is(.btn, summary, .muted, label) { font-size: 14px; }
+
+    @media (max-width: 1100px) {
+      .fr-head .fr-what { display: none; }
+      .fr-tools { flex: none; }
+      .fr-steps { flex: 1; justify-content: center; }
+      .fr-head.is-pages .fr-steps { justify-content: flex-start; overflow-x: auto; scrollbar-width: none; }
+      .sort { grid-template-columns: minmax(0, 1fr) 160px; }
+      .rate { grid-template-columns: minmax(0, 1fr) 260px; }
+      .cardv { grid-template-columns: 100px minmax(0, 1fr) 260px; }
+      .vers { padding: 8px; }
+    }
+    @media (max-width: 700px) {
+      .fr-head { flex-wrap: wrap; height: auto; padding: 4px 6px; gap: 2px; }
+      .fr-head .fr-steps { order: 3; flex: 1 0 100%; }
+      .fr-head .fr-steps button { flex: 1 0 auto; padding: 0 8px; min-height: 44px; }
+      .fr-tools { flex: 1; }
+      .fr-keys, .fr button:not(.who) > kbd { display: none; }
+      .drawer.fr .toast-banner { top: auto; bottom: 20px; }
+      .sort, .rate, .cardv { display: flex; flex-direction: column; height: auto; }
+      .shot { height: auto; aspect-ratio: 16 / 9; flex: none; }
+      .shot:has(.finish) { aspect-ratio: auto; min-height: 70vw; }
+      .views { height: auto; }
+      .dock { flex-flow: row wrap; order: 3; }
+      .dock .who, .dock .who.small { flex: 1 0 45%; min-height: 52px; }
+      .dock hr { display: none; }
+      .strip { flex: none; width: 100%; }
+      .gbox { height: 62vh; }
+      .rail { order: 3; }
+      .prev { height: 118vw; flex: none; margin: 8px; width: calc(100% - 16px); }
+      .vers { display: flex; order: 2; overflow-x: auto; }
+      .vers > * { flex: 0 0 96px !important; }
+      .opts { order: 3; }
+      .home { padding: 12px 12px 32px; }
+      .home .new { grid-template-columns: 1fr; padding: 0 0 16px; gap: 14px; }
+      .home .new > :is(div, .go) { margin: 0 16px; }
+      .shelf { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
+      .shelf .more { opacity: 1 !important; }
+      .details { padding: 16px 12px 40px; }
+      .person { grid-template-columns: 26px 38px minmax(80px, 1fr) auto auto; }
+      .person .sub { display: none; }
+      .fr.is-full .shot { height: 100vh; aspect-ratio: auto; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .fr * { animation: none !important; transition: none !important; }
+    }
   `;
   shadow.appendChild(styleEl);
 
@@ -5939,15 +6214,12 @@
   drawer.appendChild(topBar);
 
   const tabBar = el('div', 'tabs');
-  const tabDefs = IN_APP
-    ? [['session', 'Session'], ['sessions', 'History'], ['captures', 'Captures'], ['members', 'Members'], ['library', 'Library'], ['export', 'Export'], ['settings', 'Settings']]
-    : [['session', 'Session'], ['unsent', 'To send'], ['members', 'Members'], ['settings', 'Settings']];
+  const tabDefs = [['session', 'Session'], ['unsent', 'To send'], ['members', 'Members'], ['settings', 'Settings']];
   const tabButtons = {};
   for (const [id, label] of tabDefs) {
     const b = el('button', 'tab-btn', label);
     b.type = 'button';
     b.addEventListener('click', () => {
-      if (IN_APP) openTagDropdownId = '';
       activeTab = id;
       renderActiveTab();
     });
@@ -5999,11 +6271,11 @@
     drawerToastTimer = trackTimeout(() => {
       if (drawerToastEl) drawerToastEl.classList.remove('show');
       drawerToastTimer = null;
-    }, 2400);
+    }, IN_APP && (level === 'err' || level === 'warn') ? 7000 : 2400);
   }
 
   function logStatus(message, level) {
-    if (settings.logLevel === 'problems' && level !== 'warn' && level !== 'err') return;
+    if (!IN_APP && settings.logLevel === 'problems' && level !== 'warn' && level !== 'err') return;
     const line = el('div', `log-${level || 'info'}`, `[${new Date().toLocaleTimeString()}] ${message}`);
     statusLogEl.prepend(line);
     while (statusLogEl.childElementCount > 40) statusLogEl.lastElementChild.remove();
@@ -6025,7 +6297,7 @@
   }
 
   // Rebuilding a tab empties it, so put the scroll position back afterwards. Some content
-  // (photos, the app's cropper) arrives a moment later, so hold the position until it settles or the
+  // (photos) arrives a moment later, so hold the position until it settles or the
   // person scrolls.
   const SCROLL_HOLD_MS = 1000;
   let scrollTarget = null;
@@ -6446,6 +6718,10 @@
   }
 
   function applyLook() {
+    if (IN_APP) {
+      drawer.classList.add('look');
+      return;
+    }
     const look = panelLookName();
     for (const name of LOOK_LAYOUTS) drawer.classList.toggle(`look-${name}`, name === look);
     drawer.classList.toggle('look', look !== 'classic');
@@ -6472,10 +6748,6 @@
   // --- Tab: Session ---
   function renderSessionTab(token) {
     if (!session) {
-      if (IN_APP) {
-        renderNoSession();
-        return;
-      }
       const c = el('div', 'card');
       if (pageVideoId) {
         const meta = readLiveVideoMeta(pageVideoId);
@@ -6494,8 +6766,6 @@
       return;
     }
 
-    if (IN_APP && renderAppView(token)) return;
-
     const [sideCol, mainCol] = addSplit('session-split');
     sideCol.classList.add('sticky');
     if (pendingBurst()) sideCol.appendChild(renderBurstCard(pendingBurst()));
@@ -6504,7 +6774,6 @@
     const metaCard = el('div', 'card');
     const metaTop = el('div', 'row-between');
     metaTop.appendChild(el('strong', '', `Session · ${videoOf(session.videoId)}`));
-    if (IN_APP) metaTop.appendChild(renderSessionBadges());
     metaCard.appendChild(metaTop);
 
     const outfitRow = el('div', 'row outfit-row');
@@ -6556,7 +6825,7 @@
     addOutfitBtn.title = 'Capture another outfit from this video, with its own photos';
     addOutfitBtn.addEventListener('click', addOutfit);
     if (videoOutfits.length > 1 || (session.meta && session.meta.outfitName)) outfitRow.appendChild(renameOutfitBtn);
-    if (!IN_APP) outfitRow.appendChild(addOutfitBtn);
+    outfitRow.appendChild(addOutfitBtn);
     metaCard.appendChild(outfitRow);
 
     const makeMetaLabel = (labelText, key) => {
@@ -6605,7 +6874,7 @@
         clearChildren(groupPromptSlot);
         const promptRow = el('div', 'row');
         promptRow.style.paddingTop = '4px';
-        promptRow.appendChild(el('span', 'muted', IN_APP ? 'Keep current photos/scores?' : 'Keep the photos already here?'));
+        promptRow.appendChild(el('span', 'muted', 'Keep the photos already here?'));
         const keepBtn = el('button', 'btn sm primary', 'Keep');
         keepBtn.type = 'button';
         const clearBtn = el('button', 'btn sm danger', 'Replace');
@@ -6622,7 +6891,6 @@
         });
         clearBtn.addEventListener('click', () => {
           pushUndo('replace group', session);
-          if (IN_APP) closeCropper();
           session.groupId = nextId;
           delete detectedConfidence.groupId;
           if (!session.meta.manualFields.includes('groupId')) session.meta.manualFields.push('groupId');
@@ -6730,16 +6998,14 @@
     burstBtn.type = 'button';
     burstBtn.title = 'Grab several frames around this moment and pick the best';
     burstBtn.addEventListener('click', handleBurst);
-    if (!IN_APP) stageBtns.append(capBtn, burstBtn);
+    stageBtns.append(capBtn, burstBtn);
     stageBtns.appendChild(dlStageBtn);
     stageBtns.appendChild(clrStageBtn);
     stageHdr.appendChild(stageBtns);
     stageCard.appendChild(stageHdr);
 
     if (session.staging.length === 0) {
-      stageCard.appendChild(el('div', 'muted', IN_APP
-        ? 'Photos without a member land here. Click one to assign it.'
-        : 'Press Backtick (`) or click Capture to grab a frame here. Click a thumbnail to assign it to a member.'));
+      stageCard.appendChild(el('div', 'muted', 'Press Backtick (`) or click Capture to grab a frame here. Click a thumbnail to assign it to a member.'));
     } else {
       const strip = el('div', 'staging-strip');
       for (let idx = 0; idx < session.staging.length; idx++) {
@@ -6818,15 +7084,14 @@
     // Dropping a member's picture here sends it back to staging
     makeDropTarget(stageCard, (d) => Boolean(d.fromMember), (d) => unassignMember(d.fromMember));
     sideCol.appendChild(stageCard);
-    if (!IN_APP) sideCol.appendChild(renderSendCard());
+    sideCol.appendChild(renderSendCard());
 
     // Quick controls: display mode, sort, add member
     const orderedMembers = session.order.map((id) => ({ id, ...session.members[id] })).filter((m) => m.name !== undefined);
     const toolBar = el('div', 'row-between');
     const photoCount = orderedMembers.filter((m) => m.frameId).length;
-    toolBar.appendChild(el('div', 'muted', IN_APP ? ratingSummary(orderedMembers) : `${photoCount} of ${orderedMembers.length} have a photo`));
+    toolBar.appendChild(el('div', 'muted', `${photoCount} of ${orderedMembers.length} have a photo`));
     const modeRow = el('div', 'row');
-    if (IN_APP) modeRow.append(...makeRatingButtons());
     const rosterSortBtn = el('button', 'btn sm', 'Roster Order');
     rosterSortBtn.type = 'button';
     rosterSortBtn.addEventListener('click', () => {
@@ -6847,7 +7112,6 @@
     modeRow.appendChild(rosterSortBtn);
     toolBar.appendChild(modeRow);
     mainCol.appendChild(toolBar);
-    if (IN_APP) renderRatingProgress(mainCol);
     const memberList = el('div', 'member-list');
     mainCol.appendChild(memberList);
 
@@ -6857,7 +7121,6 @@
       const m = session.members[mid];
       if (!m) continue;
       const card = el('div', 'member-card');
-      if (IN_APP) markTier(card, m);
 
       const top = el('div', 'row');
       top.style.flexWrap = 'nowrap';
@@ -6873,7 +7136,6 @@
         }).catch(() => {});
         im.draggable = false;
         thumbBox.appendChild(im);
-        if (IN_APP) openCropperOnClick(thumbBox, mid);
       }
       if (m.frameId) makeDraggable(thumbBox, m.frameId, mid);
       makeDropTarget(card, (d) => d.fromMember !== mid, (d) => assignFrame(d.frameId, mid));
@@ -6898,16 +7160,12 @@
         tsChip.style.padding = '1px 6px';
         tsChip.style.fontSize = '11px';
         tsChip.style.display = 'none';
-        tsChip.title = IN_APP ? 'Open the video at this moment' : 'Jump YouTube video to this frame';
+        tsChip.title = 'Jump YouTube video to this frame';
         SessionStore.getFrame(m.frameId).then((rec) => {
           if (token !== renderToken || !rec || !Number.isFinite(rec.time)) return;
           tsChip.textContent = formatTime(rec.time);
           tsChip.style.display = '';
           tsChip.addEventListener('click', () => {
-            if (IN_APP) {
-              window.open(`${watchUrl(rec.videoId)}&t=${Math.floor(rec.time)}s`, '_blank', 'noopener');
-              return;
-            }
             const video = getVideoElement();
             if (!video) return;
             video.currentTime = Math.max(0, rec.time);
@@ -6916,11 +7174,9 @@
         }).catch(() => {});
         nameWrap.appendChild(tsChip);
       }
-      if (IN_APP) addEnhancedBadge(nameWrap, m);
       nameRow.appendChild(nameWrap);
 
       const metaBtns = el('div', 'member-meta-actions');
-      if (IN_APP) addFavoriteButton(metaBtns, m);
       const upBtn = el('button', 'btn sm', '↑');
       upBtn.type = 'button';
       upBtn.title = 'Move member up';
@@ -6978,7 +7234,6 @@
           }
           session.order = session.order.filter((x) => x !== mid);
           delete session.members[mid];
-          if (IN_APP) closeCropper(mid);
           scheduleSave();
           renderActiveTab();
         });
@@ -6999,9 +7254,8 @@
       camBtn.type = 'button';
       camBtn.title = i < 9 ? `Capture directly (Shift+${i + 1})` : 'Capture directly';
       camBtn.addEventListener('click', () => handleCaptureToMember(mid));
-      if (!IN_APP) primaryGroup.appendChild(camBtn);
+      primaryGroup.appendChild(camBtn);
 
-      if (IN_APP && m.frameId) addCropButton(primaryGroup, mid);
       actionBtns.appendChild(primaryGroup);
 
       if (m.frameId) {
@@ -7012,7 +7266,6 @@
         toStgBtn.addEventListener('click', () => unassignMember(mid));
         secondaryGroup.appendChild(toStgBtn);
 
-        if (IN_APP) addRevertButton(secondaryGroup, m, mid);
         const delImgBtn = el('button', 'btn sm danger', 'Del img');
         delImgBtn.type = 'button';
         delImgBtn.title = 'Remove photo from this member card and delete it if unused';
@@ -7024,12 +7277,9 @@
       }
       info.append(nameRow, actionBtns);
 
-      if (IN_APP) addRatingControls(info, m, mid);
-
       top.appendChild(info);
       card.appendChild(top);
 
-      if (IN_APP) card.appendChild(renderTagRow(m, mid));
       memberList.appendChild(card);
     }
 
@@ -7342,7 +7592,7 @@
     // A capture can be used by another outfit than the one it was taken for
     const byFrame = new Map();
     for (const s of byVideo.values()) {
-      for (const x of [...(s.staging || []), ...activeSessionMembers(s)]) if (x && x.frameId) byFrame.set(x.frameId, s);
+      for (const id of sessionFrameIds(s)) byFrame.set(id, s);
     }
     return frames
       .filter(wanted)
@@ -7865,7 +8115,7 @@
     });
     return makeCard(
       'Setups',
-      el('div', 'muted', IN_APP ? 'Switch picture quality, burst and card look in one click.' : 'Switch picture quality and burst in one click.'),
+      el('div', 'muted', 'Switch picture quality and burst in one click.'),
       list,
       inp
     );
@@ -8073,14 +8323,15 @@
     const token = ++renderToken;
     setTierCuts(settings.tierCuts);
     if (!drawerOpen) return;
+    if (IN_APP) applyLook();
+    if (IN_APP && renderAppScreen(token)) return;
     for (const [id, btn] of Object.entries(tabButtons)) {
       btn.classList.toggle('active', id === activeTab);
     }
     applyLook();
     renderStatusBanner();
     renderPageBar();
-    let view = activeTab;
-    if (IN_APP && activeTab === 'session') view = appSessionView();
+    const view = activeTab;
     const oldStrip = bodyEl.querySelector('.staging-strip');
     const stripAt = oldStrip ? [oldStrip.scrollLeft, oldStrip.scrollTop] : [0, 0];
     const oldSplitCols = bodyEl.querySelectorAll('.session-split > .split-col');
@@ -8088,8 +8339,6 @@
       sessionSplitScroll = Array.from(oldSplitCols, (c) => c.scrollTop);
     }
     rememberScroll();
-    // The cropper opens at the top, so opening it always starts there
-    if (view === 'session:crop' && renderedView !== view) scrollByView.set(view, 0);
     renderedView = view;
     clearChildren(bodyEl);
     if (activeTab === 'session') renderSessionTab(token);
@@ -8548,1063 +8797,686 @@
   }
 
   // =========================================================================
-  // App only: what the app adds to the Session, Members and Settings tabs
+  // App only: the frame around every screen. Pictures, steps, keys, Find, menus and Undo.
   // =========================================================================
-  let cropMemberId = ''; // Member in the cropper, '' when it's closed
-  let openTagDropdownId = '';
 
-  function closeAppViews() {
-    cropMemberId = '';
-    rateMemberId = '';
-    rateShowOriginal = false;
-    openTagDropdownId = '';
-    enhancePendingPreview = null;
-  }
-
-  // Closes the cropper, or only if it shows this member
-  function closeCropper(memberId) {
-    if (!memberId || cropMemberId === memberId) cropMemberId = '';
-  }
-
-  // Escape closes one thing at a time
-  function closeTopAppView() {
-    if (cropMemberId) cropMemberId = '';
-    else if (openTagDropdownId) openTagDropdownId = '';
-    else return;
-    renderActiveTab();
-  }
-
-  function appSessionView() {
-    return cropMemberId ? 'session:crop' : isRating() ? 'session:rate' : 'session';
-  }
-
-  function renderAppTab(token) {
-    if (activeTab === 'sessions') renderSessionsTab(token);
-    else if (activeTab === 'captures') renderCapturesTab(token);
-    else if (activeTab === 'library') renderLibraryTab(token);
-    else if (activeTab === 'export') renderExportTab(token);
-    else if (activeTab === 'settings') renderAppSettingsTab(token);
-  }
-
-  function renderNoSession() {
-    bodyEl.appendChild(makeEmptyState('No session is open. Pick one in History.', 'Go to History', () => {
-      activeTab = 'sessions';
-      renderActiveTab();
-    }));
-  }
-
-  // Draws the open cropper or rate view. Returns true when that replaces the Session tab.
-  function renderAppView(token) {
-    const cropped = cropMemberId && session.members[cropMemberId];
-    if (cropped && cropped.frameId) renderCropper(bodyEl, cropped, token);
-    if (cropMemberId || !isRating()) return false;
-    renderRateView(token);
-    return true;
-  }
-
-  function handleAppKeys(event) {
-    if (handleRateKeys(event) || handleCropKeys(event)) return true;
-    if (!session || !matchesHotkey(event, settings.hotkeys.rate)) return false;
-    event.preventDefault();
-    event.stopPropagation();
-    if (isRating() && drawerOpen && activeTab === 'session') closeRate();
-    else openRate();
-    return true;
-  }
-
-  addListener(drawer, 'click', (e) => {
-    if (!openTagDropdownId) return;
-    const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
-    const inside = path.some((n) => n && n.classList && n.classList.contains('tag-dropdown'));
-    if (!inside) {
-      openTagDropdownId = '';
-      renderActiveTab();
+  // Builds an element. `props` can hold text, className, on (events), data, style and plain attributes.
+  function h(tag, props = {}, ...children) {
+    const { text, on = {}, data = {}, style = {}, ...rest } = props;
+    const node = el(tag, rest.className, text);
+    delete rest.className;
+    for (const [name, run] of Object.entries(on)) node.addEventListener(name, run);
+    Object.assign(node.dataset, data);
+    for (const [name, value] of Object.entries(style)) node.style.setProperty(name, value);
+    for (const [name, value] of Object.entries(rest)) {
+      if (value === null || value === undefined || value === false) continue;
+      node.setAttribute(name, value === true ? '' : String(value));
     }
-  });
-
-  // Pin and Finalize, beside the session's title
-  function renderSessionBadges() {
-    const metaBadges = el('div', 'row');
-    const pinBtn = el('button', `btn sm ${session.pinned ? 'gold' : ''}`, session.pinned ? 'Pinned' : 'Pin');
-    pinBtn.type = 'button';
-    pinBtn.addEventListener('click', () => {
-      pushUndo(session.pinned ? 'unpin' : 'pin', session);
-      session.pinned = !session.pinned;
-      scheduleSave();
-      renderActiveTab();
-    });
-    const finBtn = el('button', `btn sm ${session.status === 'finalized' ? 'active' : ''}`, session.status === 'finalized' ? 'Finalized' : 'Finalize');
-    finBtn.type = 'button';
-    finBtn.addEventListener('click', () => {
-      pushUndo('finalize', session);
-      session.status = session.status === 'finalized' ? 'draft' : 'finalized';
-      scheduleSave();
-      renderActiveTab();
-    });
-    metaBadges.appendChild(pinBtn);
-    metaBadges.appendChild(finBtn);
-    return metaBadges;
+    if (tag === 'button' && !rest.type) node.type = 'button';
+    node.append(...children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false && c !== ''));
+    return node;
   }
 
-  function ratingSummary(members) {
-    const stats = computeSessionRatings(members);
-    return stats.average !== null ? `Avg ${stats.average.toFixed(1)} · MVP: ${stats.mvpNames.join(', ')}` : 'No scores yet';
+  const key = (text) => h('kbd', { text });
+
+  function pressable(label, pressed, run, props = {}) {
+    return h('button', { ...props, 'aria-pressed': String(Boolean(pressed)), on: { click: run } }, label);
   }
 
-  function makeRatingButtons() {
-    const rateBtn = el('button', 'btn sm primary', 'Rate');
-    rateBtn.type = 'button';
-    rateBtn.title = 'Rate one member at a time from the keyboard (Alt+Shift+R)';
-    rateBtn.addEventListener('click', () => openRate());
-    const modeBtn = el('button', 'btn sm', settings.ratingMode === 'score' ? 'Mode: Score' : 'Mode: Tier');
-    modeBtn.type = 'button';
-    modeBtn.addEventListener('click', () => {
-      settings.ratingMode = settings.ratingMode === 'score' ? 'tier' : 'score';
-      RosterStore.saveSettings(settings);
-      renderActiveTab();
-    });
-    const sortBtn = el('button', 'btn sm', 'Sort Score');
-    sortBtn.type = 'button';
-    sortBtn.addEventListener('click', () => {
-      pushUndo('sort by score', session);
-      session.order.sort((a, b) => compareFits(session.members[a] || {}, session.members[b] || {}));
-      scheduleSave();
-      renderActiveTab();
-    });
-    return [rateBtn, modeBtn, sortBtn];
+  function toggleRow(label, on, run, props = {}) {
+    return h('button', { className: 'tog', role: 'switch', 'aria-checked': String(Boolean(on)), ...props, on: { click: run } }, label, h('i'));
   }
 
-  function renderRatingProgress(mainCol) {
-    const activeMembers = activeSessionMembers(session);
-    const photoCount = activeMembers.filter((m) => m.frameId).length;
-    const { ratedCount, average: sessAvg } = computeSessionRatings(activeMembers);
-    if (activeMembers.length === 0) return;
-    const progCard = el('div', 'card session-progress');
-    const progTop = el('div', 'row-between');
-    const statsText = `${photoCount}/${activeMembers.length} photos · ${ratedCount}/${activeMembers.length} rated${sessAvg !== null ? ` · Avg ${sessAvg.toFixed(1)}` : ''}`;
-    progTop.appendChild(el('span', 'muted', statsText));
-    const firstUnratedId = session.order.find((id) => session.members[id] && normalizeScore(session.members[id].score) === null);
-    if (firstUnratedId) {
-      const nextBtn = el('button', 'btn sm primary', 'Next unrated →');
-      nextBtn.type = 'button';
-      nextBtn.addEventListener('click', () => openRate(firstUnratedId));
-      progTop.appendChild(nextBtn);
+  // --- What the screens remember. None of this is saved with the session. ---
+  const view = {};
+  function resetView() {
+    Object.assign(view, {
+      at: '', done: false, burst: true, grid: false, filter: 'all', picked: new Set(), lastPicked: '',
+      full: false, zoom: false, zoomAt: '50% 50%', who: '', shot: '', look: 'one', spot: null, page: 0,
+      startedAt: 0, presses: 0, seconds: 0, addingTag: false,
+    });
+  }
+  resetView();
+  const gridSize = { value: 230 };
+
+  const STEPS = [['sort', 'Sort'], ['rate', 'Rate'], ['card', 'Card']];
+  const PAGES = [['home', 'Stages'], ['captures', 'Best fits'], ['library', 'All pictures'], ['stats', 'Stats'], ['compare', 'Compare'], ['members', 'Groups'], ['settings', 'Settings']];
+  const isStageScreen = (tab) => tab === 'stage' || STEPS.some(([id]) => id === tab);
+
+  // --- The open stage's pictures ---
+  const stagePictures = new Map(); // id to { time, url, thumb, missing }
+  const sharpness = {};
+  let blurry = new Set();
+  let loadingPictures = null;
+  let measuring = false;
+
+  const pictureTime = (id) => (stagePictures.has(id) ? stagePictures.get(id).time : null);
+  const isBlurryPicture = (id) => blurry.has(id);
+  const pictureContext = { timeOf: pictureTime, isBlurry: isBlurryPicture };
+  const allPictures = () => pictureList(session, pictureTime);
+  const thumbOf = (id) => (stagePictures.get(id) || {}).thumb || '';
+  const urlOf = (id) => (stagePictures.get(id) || {}).url || '';
+
+  function forgetPictures() {
+    for (const p of stagePictures.values()) {
+      revokeObjectUrl(p.url);
+      if (p.thumb !== p.url) revokeObjectUrl(p.thumb);
     }
-    const track = el('div', 'stat-bar-track');
-    const fill = el('div', 'stat-bar-fill');
-    const pct = Math.round((ratedCount / activeMembers.length) * 100);
-    fill.style.width = `${ratedCount > 0 ? Math.max(4, pct) : 0}%`;
-    fill.style.background = pct === 100 ? 'var(--k-ok, linear-gradient(90deg, #22c55e, #4ade80))' : 'var(--k-accent, linear-gradient(90deg, #7c3aed, #a78bfa))';
-    track.appendChild(fill);
-    progCard.append(progTop, track);
-    mainCol.appendChild(progCard);
+    stagePictures.clear();
+    for (const id of Object.keys(sharpness)) delete sharpness[id];
+    blurry = new Set();
+    decoded.clear();
+    stripButtons.clear();
+    dropCardImages();
   }
 
-  // What the app adds to a member's card on the Session tab
-  function markTier(card, m) {
-    const tier = scoreToTier(m.score);
-    if (tier) card.classList.add(`tier-${tier}`);
-  }
-
-  function openCropperOnClick(thumbBox, mid) {
-    thumbBox.title = 'Click to crop';
-    thumbBox.addEventListener('click', () => {
-      cropMemberId = mid;
-      renderActiveTab();
-    });
-  }
-
-  function addEnhancedBadge(nameWrap, m) {
-    if (!m.originalFrameId) return;
-    const badge = el('span', 'badge', 'Enhanced');
-    badge.style.fontSize = '10px';
-    nameWrap.appendChild(badge);
-  }
-
-  function addFavoriteButton(row, m) {
-    row.appendChild(makeFavoriteButton(m, () => {
-      pushUndo(`favorite ${m.name}`, session);
-      m.favorite = !m.favorite;
-      scheduleSave();
-      renderActiveTab();
-    }));
-  }
-
-  function addCropButton(row, mid) {
-    const btn = el('button', 'btn sm', 'Crop');
-    btn.type = 'button';
-    btn.addEventListener('click', () => {
-      cropMemberId = mid;
-      renderActiveTab();
-    });
-    row.appendChild(btn);
-  }
-
-  function addRevertButton(row, m, mid) {
-    if (!m.originalFrameId) return;
-    const revOneBtn = el('button', 'btn sm', 'Revert');
-    revOneBtn.type = 'button';
-    revOneBtn.title = 'Restore original unenhanced photo for this member';
-    revOneBtn.addEventListener('click', () => {
-      armInlineConfirm(`rev-mem-${mid}`, revOneBtn, 'Revert', () => {
-        const cur = session && session.members[mid];
-        if (!cur || !cur.originalFrameId) return;
-        pushUndo(`revert ${cur.name}`, session);
-        cur.frameId = cur.originalFrameId;
-        delete cur.originalFrameId;
-        scheduleSave();
-        showDrawerToast(`Reverted ${cur.name} to original.`, 'info');
-        renderActiveTab();
-      });
-    });
-    row.appendChild(revOneBtn);
-  }
-
-  function addRatingControls(info, m, mid) {
-    const tier = scoreToTier(m.score);
-    // Score / Tier controls
-    const rateRow = el('div', 'row score-row');
-    const scoreInput = document.createElement('input');
-    scoreInput.type = 'number';
-    scoreInput.min = '1';
-    scoreInput.max = '10';
-    scoreInput.step = '0.5';
-    scoreInput.placeholder = '—';
-    scoreInput.value = m.score !== null && m.score !== undefined ? String(m.score) : '';
-    scoreInput.addEventListener('change', () => {
-      const next = normalizeScore(scoreInput.value);
-      if (next !== m.score) pushUndo(`score for ${m.name}`, session);
-      m.score = next;
-      scoreInput.value = m.score !== null ? String(m.score) : '';
-      scheduleSave();
-      renderActiveTab();
-    });
-    rateRow.appendChild(scoreInput);
-
-    for (const t of ['S', 'A', 'B', 'C', 'D']) {
-      const tb = el('button', `btn sm tier-btn tier-btn-${t} ${tier === t ? 'active' : ''}`, t);
-      tb.type = 'button';
-      tb.addEventListener('click', () => {
-        pushUndo(`tier for ${m.name}`, session);
-        m.score = tierToDefaultScore(t);
-        scheduleSave();
-        renderActiveTab();
-      });
-      rateRow.appendChild(tb);
-    }
-    const clrScore = el('button', 'btn sm', '×');
-    clrScore.type = 'button';
-    clrScore.title = 'Clear score';
-    clrScore.addEventListener('click', () => {
-      if (m.score === null) return;
-      pushUndo(`clear score for ${m.name}`, session);
-      m.score = null;
-      scheduleSave();
-      renderActiveTab();
-    });
-    rateRow.appendChild(clrScore);
-    info.appendChild(rateRow);
-
-    // Note input
-    const noteInp = document.createElement('input');
-    noteInp.type = 'text';
-    noteInp.placeholder = 'Short outfit note…';
-    noteInp.value = m.note || '';
-    noteInp.addEventListener('input', () => {
-      pushUndoOnce(`note:${mid}`, `note for ${m.name}`);
-      m.note = noteInp.value;
-      scheduleSave();
-    });
-    info.appendChild(noteInp);
-  }
-
-  function renderTagRow(m, mid) {
-    // Tags dropdown (compact trigger + selected pills + full multi-select menu)
-    const tagRow = el('div', 'row');
-    tagRow.style.alignItems = 'center';
-    const memberTags = Array.isArray(m.tags) ? m.tags : [];
-    const presetTags = settings.tags || DEFAULT_TAGS;
-    const allTags = [...presetTags, ...memberTags.filter((t) => !presetTags.includes(t))];
-
-    const dd = document.createElement('details');
-    dd.className = 'tag-dropdown';
-    if (openTagDropdownId === mid) dd.open = true;
-    dd.addEventListener('toggle', () => {
-      if (dd.open) openTagDropdownId = mid;
-      else if (openTagDropdownId === mid) openTagDropdownId = '';
-    });
-    const summary = el('summary', 'btn sm tag-dropdown-btn', memberTags.length > 0 ? `Tags (${memberTags.length}) ▾` : 'Tags ▾');
-    dd.appendChild(summary);
-
-    const menu = el('div', 'tag-dropdown-menu');
-    for (const tag of allTags) {
-      const active = memberTags.includes(tag);
-      const item = el('label', `tag-dropdown-item ${active ? 'selected' : ''}`);
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      cb.checked = active;
-      cb.addEventListener('change', () => {
-        const cur = Array.isArray(m.tags) ? [...m.tags] : [];
-        const idx = cur.indexOf(tag);
-        if (cb.checked && idx < 0) cur.push(tag);
-        else if (!cb.checked && idx >= 0) cur.splice(idx, 1);
-        pushUndo(`tag for ${m.name}`, session);
-        m.tags = cur;
-        scheduleSave();
-        openTagDropdownId = mid;
-        renderActiveTab();
-      });
-      item.append(cb, el('span', '', tag));
-      menu.appendChild(item);
-    }
-
-    const customTagInp = document.createElement('input');
-    customTagInp.type = 'text';
-    customTagInp.placeholder = '+ custom tag (Enter)';
-    customTagInp.className = 'tag-input tag-dropdown-input';
-    customTagInp.addEventListener('keydown', (e) => {
-      if (e.key !== 'Enter') return;
-      e.preventDefault();
-      const val = customTagInp.value.trim();
-      if (!val) return;
-      const matchPreset = presetTags.find((t) => t.toLowerCase() === val.toLowerCase());
-      const canonical = matchPreset || val;
-      const cur = Array.isArray(m.tags) ? [...m.tags] : [];
-      if (!cur.some((t) => t.toLowerCase() === canonical.toLowerCase())) cur.push(canonical);
-      pushUndo(`tag for ${m.name}`, session);
-      m.tags = cur;
-      scheduleSave();
-      openTagDropdownId = mid;
-      renderActiveTab();
-    });
-    menu.appendChild(customTagInp);
-    dd.appendChild(menu);
-    tagRow.appendChild(dd);
-
-    for (const sTag of memberTags) {
-      const tp = el('button', 'tag-pill selected', `${sTag} ×`);
-      tp.type = 'button';
-      tp.title = 'Remove tag';
-      tp.addEventListener('click', () => {
-        pushUndo(`tag for ${m.name}`, session);
-        m.tags = (m.tags || []).filter((t) => t !== sTag);
-        scheduleSave();
-        renderActiveTab();
-      });
-      tagRow.appendChild(tp);
-    }
-    return tagRow;
-  }
-
-  // Spellings in saved sessions that match nobody in the group
-  function renderNamesToLink(pickerCol, cur, token) {
-    if (!cur || !cur.members.length) return;
-    const linkCard = el('div', 'card');
-    SessionStore.listSessions().then((all) => {
-      const names = token === renderToken ? unlinkedNames(all.filter((s) => !isUntouchedSession(s)), cur) : [];
-      if (!names.length) return;
-      linkCard.appendChild(el('strong', '', 'Names to link'));
-      linkCard.appendChild(el('div', 'muted', `Your ${cur.name} sessions use these names, but nobody in the group has them. Pick who each one is, and History counts them as one person.`));
-      for (const name of names) {
-        const row = el('label', 'field', name);
-        const pick = document.createElement('select');
-        pick.appendChild(new Option('Not linked', ''));
-        cur.members.forEach((m, i) => pick.appendChild(new Option(m.name, String(i))));
-        pick.addEventListener('change', () => {
-          const member = pick.value !== '' && cur.members[Number(pick.value)];
-          if (!member || !addAlias(cur, member, name)) return;
-          RosterStore.saveRosters(rosters);
-          logStatus(`Linked "${name}" to ${member.name}.`, 'ok');
-          renderActiveTab();
+  // Reads pictures and thumbnails together, which is much quicker than one at a time
+  async function readPictures(ids) {
+    const db = await openDb();
+    try {
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction([STORE_FRAMES, STORE_THUMBS], 'readonly');
+        const rows = ids.map((id) => {
+          const row = { id, frame: null, thumb: null };
+          tx.objectStore(STORE_FRAMES).get(id).onsuccess = (e) => { row.frame = e.target.result || null; };
+          tx.objectStore(STORE_THUMBS).get(id).onsuccess = (e) => { row.thumb = e.target.result || null; };
+          return row;
         });
-        row.appendChild(pick);
-        linkCard.appendChild(row);
-      }
-      pickerCol.appendChild(linkCard);
-    }).catch((err) => logStatus(`Could not check names: ${err.message}`, 'warn'));
-  }
-
-  function renderAppSettingsTab(token) {
-    const [leftCol, rightCol] = addSplit('even');
-    const handleLbl = el('label', 'field', 'Footer Handle (blank by default)');
-    const handleInp = document.createElement('input');
-    handleInp.type = 'text';
-    handleInp.value = settings.handle || '';
-    handleInp.addEventListener('input', () => {
-      settings.handle = handleInp.value.trim();
-      RosterStore.saveSettings(settings);
-    });
-    handleLbl.appendChild(handleInp);
-    const lookCard = makeCard('Look', makeGrid(makeSelect('panelLook', 'Look', applyLook), makeSelect('logLevel', 'Messages at the bottom')), handleLbl);
-    leftCol.append(renderSetupsCard(), renderRatingCard(), renderFilesCard(token));
-    rightCol.append(lookCard, renderTagsCard(), renderAppBackupCard(token));
-  }
-
-  function renderTagsCard() {
-    const tags = settings.tags || DEFAULT_TAGS;
-    const save = (next) => {
-      settings.tags = next;
-      settings = RosterStore.saveSettings(settings);
-      renderActiveTab();
-    };
-    const row = el('div', 'row');
-    for (const tag of tags) {
-      const pill = el('button', 'tag-pill', `${tag} ×`);
-      pill.type = 'button';
-      pill.title = 'Remove from the list. Members who have it keep it.';
-      pill.addEventListener('click', () => save(tags.filter((t) => t !== tag)));
-      row.appendChild(pill);
+        tx.oncomplete = () => resolve(rows);
+        tx.onerror = () => reject(tx.error || new Error('Pictures could not be read'));
+        tx.onabort = () => reject(tx.error || new Error('Pictures could not be read'));
+      });
+    } finally {
+      db.close();
     }
-    const inp = document.createElement('input');
-    inp.type = 'text';
-    inp.className = 'tag-input';
-    inp.placeholder = '+ tag';
-    inp.addEventListener('keydown', (e) => {
-      const nextTag = inp.value.trim();
-      if (e.key !== 'Enter' || !nextTag) return;
-      e.preventDefault();
-      if (tags.some((t) => t.toLowerCase() === nextTag.toLowerCase())) {
-        logStatus('That tag is already in the list.', 'info');
-        return;
-      }
-      save([...tags, nextTag]);
-    });
-    row.appendChild(inp);
-    const card = makeCard('Tags', el('div', 'muted', 'The tags offered on every member. Click one to remove it.'), row);
-    if (settings.tags) {
-      const reset = el('button', 'btn sm', 'Reset to the built-in tags');
-      reset.type = 'button';
-      reset.addEventListener('click', () => save(null));
-      card.appendChild(reset);
-    }
-    return card;
   }
 
-  function renderRatingCard() {
-    const cuts = settings.tierCuts || DEFAULT_TIER_CUTS;
-    const grid = el('div', 'grid-2');
-    for (const t of ['S', 'A', 'B', 'C']) {
-      const lbl = el('label', 'field', `${t} starts at`);
-      const inp = document.createElement('input');
-      inp.type = 'number';
-      inp.min = '1.5';
-      inp.max = '10';
-      inp.step = '0.5';
-      inp.value = String(cuts[t]);
-      inp.addEventListener('change', () => {
-        patchSettings({ tierCuts: normalizeTierCuts({ ...cuts, [t]: inp.value }) });
+  function unreadPictures() {
+    return session ? sessionFrameIds(session).filter((id) => !stagePictures.has(id)) : [];
+  }
+
+  // Returns true when everything the stage needs is ready
+  function picturesReady() {
+    const ids = unreadPictures();
+    if (!ids.length) return true;
+    if (!loadingPictures) {
+      const forStage = session.videoId;
+      loadingPictures = readPictures(ids).then((rows) => {
+        if (!session || session.videoId !== forStage) return;
+        for (const { id, frame, thumb } of rows) {
+          if (stagePictures.has(id)) continue;
+          const url = frame && frame.blob instanceof Blob ? makeObjectUrl(frame.blob) : '';
+          stagePictures.set(id, {
+            time: frame && Number.isFinite(frame.time) ? frame.time : null,
+            url,
+            thumb: thumb && thumb.blob instanceof Blob ? makeObjectUrl(thumb.blob) : url,
+            blob: url ? frame.blob : null,
+            missing: !url,
+          });
+        }
+        measureSharpness();
+      }).catch((err) => {
+        for (const id of ids) if (!stagePictures.has(id)) stagePictures.set(id, { time: null, url: '', thumb: '', blob: null, missing: true });
+        logStatus(`Could not load the pictures: ${err.message}`, 'err');
+      }).finally(() => {
+        loadingPictures = null;
         renderActiveTab();
       });
-      lbl.appendChild(inp);
-      grid.appendChild(lbl);
     }
-    const card = makeCard(
-      'Rating',
-      grid,
-      el('div', 'muted', 'Each starts below the one before it. Saved scores stay the same, and their tier letters follow these cutoffs.'),
-      makeCheckbox('Start new sessions with the whole group', settings.startWithRoster, (on) => patchSettings({ startWithRoster: on }))
-    );
-    if (settings.tierCuts) {
-      const reset = el('button', 'btn sm', 'Reset the cutoffs');
-      reset.type = 'button';
-      reset.addEventListener('click', () => {
-        patchSettings({ tierCuts: null });
-        renderActiveTab();
-      });
-      card.appendChild(reset);
+    return false;
+  }
+
+  // Measures how sharp each picture is, a few at a time so nothing else waits for it.
+  // Looks at the middle half, where the person nearly always is.
+  async function measureSharpness() {
+    if (measuring || !session) return;
+    measuring = true;
+    const forStage = session.videoId;
+    const known = session.sharpness || {};
+    const queue = allPictures().map((p) => p.id);
+    const canvas = document.createElement('canvas');
+    canvas.width = 240;
+    canvas.height = 270;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    try {
+      for (const id of queue) {
+        if (id in sharpness) continue;
+        if (Number.isFinite(known[id])) {
+          sharpness[id] = known[id];
+          continue;
+        }
+        const picture = stagePictures.get(id);
+        if (!picture || !picture.blob) continue;
+        const image = await createImageBitmap(picture.blob).catch(() => null);
+        if (!session || session.videoId !== forStage) return;
+        sharpness[id] = 0;
+        if (!image) continue;
+        ctx.drawImage(image, image.width / 4, 0, image.width / 2, image.height, 0, 0, canvas.width, canvas.height);
+        image.close();
+        sharpness[id] = Math.round(sharpnessOf(ctx.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height));
+      }
+    } finally {
+      measuring = false;
     }
-    return card;
+    if (!session || session.videoId !== forStage) return;
+    session.sharpness = { ...sharpness }; // Goes along with the next save
+    const before = [...blurry].sort().join();
+    blurry = blurryPictures(allPictures(), sharpness);
+    if ([...blurry].sort().join() !== before && isStageScreen(activeTab) && !isTypingInDrawer() && !dragging) renderActiveTab();
+    if (session && allPictures().some((p) => !(p.id in sharpness) && (stagePictures.get(p.id) || {}).blob)) measureSharpness();
   }
 
-  // =========================================================================
-  // App only: rate view and cropper
-  // =========================================================================
+  // Decoded pictures are kept a while, so the next one shows without a blank moment
+  const decoded = new Map();
+  const DECODED_KEPT = 14;
 
-  let rateMemberId = ''; // '' when the view is closed
-  let rateFullFrame = false; // Show the whole photo in the rate view instead of the crop
-  let rateShowOriginal = false;
-  let rateImage = { frameId: '', url: '' };
-
-  function clearRateImage() {
-    if (rateImage.url) revokeObjectUrl(rateImage.url);
-    rateImage = { frameId: '', url: '' };
+  function bigPicture(id) {
+    if (!urlOf(id)) return h('img', { alt: '' });
+    let img = decoded.get(id);
+    decoded.delete(id);
+    if (!img) {
+      img = h('img', { alt: '', draggable: 'false' });
+      img.src = urlOf(id);
+      img.decode().catch(() => {});
+    }
+    decoded.set(id, img);
+    for (const old of [...decoded.keys()].slice(0, Math.max(0, decoded.size - DECODED_KEPT))) decoded.delete(old);
+    return img;
   }
 
-  function isRating() {
-    return Boolean(rateMemberId && session && session.members[rateMemberId]);
+  // Shows a thumbnail cut the way the card will cut it. The box must have a fixed shape.
+  function cropStyle(crop, boxShape, imageShape = 16 / 9) {
+    const { fx, fy, zoom } = normalizeCrop(crop);
+    const share = Math.min(1, boxShape / imageShape) / zoom;
+    const tall = Math.min(1, imageShape / boxShape) / zoom;
+    const x = share < 1 ? clamp((fx - share / 2) / (1 - share), 0, 1) : 0.5;
+    const y = tall < 1 ? clamp((fy - tall / 2) / (1 - tall), 0, 1) : 0.5;
+    return { 'object-position': `${x * 100}% ${y * 100}%` };
   }
 
-  function openRate(memberId) {
-    if (!session) {
-      logStatus('Start or open a session first.', 'warn');
+  // --- Members and piles ---
+  const PLACE_COLORS = ['#86aef8', '#f29683', '#ecca66', '#82cfa5', '#c9a0f0', '#6fcfd8', '#f0a0c4', '#b8d06a', '#e5b088', '#9fb4c8', '#d98be0', '#74c98a', '#f2b84f', '#7f9cf0', '#e58a9a', '#8fd0c0'];
+  // Members after the ninth use letters that Sort has no other job for
+  const MEMBER_KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', 'Q', 'W', 'E', 'R', 'T', 'Y', 'U'];
+  const memberIds = () => session.order.filter((id) => session.members[id]);
+
+  function placeName(to) {
+    if (to === GROUP_PILE) return 'Group';
+    if (to === SKIP_PILE) return 'Skipped';
+    return session.members[to] ? session.members[to].name || 'No name' : 'Unsorted';
+  }
+
+  function placeColor(to) {
+    if (!to) return 'transparent';
+    if (to === GROUP_PILE) return '#d0d0d0';
+    if (to === SKIP_PILE) return '#7a7a7a';
+    return PLACE_COLORS[session.order.indexOf(to) % PLACE_COLORS.length];
+  }
+
+  const scoreText = (m) => (m && normalizeScore(m.score) !== null ? formatRatingDisplay(m.score, 'score') : '');
+
+  // --- Changes, Undo and Redo ---
+  const redoStack = [];
+
+  // Every change goes through here. `once` groups the small steps of one drag or one text field.
+  function edit(label, change, once) {
+    const before = undoStack.length;
+    const top = undoStack[before - 1];
+    if (once) pushUndoOnce(once, label);
+    else pushUndo(label, session);
+    if (undoStack[undoStack.length - 1] !== top) Object.assign(undoStack[undoStack.length - 1], { at: view.at, tab: activeTab, who: view.who });
+    redoStack.length = 0;
+    change(session);
+    scheduleSave();
+  }
+
+  function timeTravel(back) {
+    const [from, to] = back ? [undoStack, redoStack] : [redoStack, undoStack];
+    if (!session) return;
+    const step = from.pop();
+    if (!step) {
+      showDrawerToast(back ? 'Nothing to undo' : 'Nothing to redo', 'info');
       return;
     }
-    const first = memberId || session.order.find((id) => session.members[id] && session.members[id].score === null) || session.order[0];
-    if (!first) return;
-    rateMemberId = first;
-    selectedStagingId = '';
-    cropMemberId = '';
-    activeTab = 'session';
-    if (!drawerOpen) toggleDrawer(true);
-    renderActiveTab();
-  }
-
-  function closeRate() {
-    rateMemberId = '';
-    clearRateImage();
-    renderActiveTab();
-  }
-
-  function moveRate(by) {
-    if (!session) { closeRate(); return; }
-    const ids = session.order.filter((id) => session.members[id]);
-    if (ids.length === 0) { closeRate(); return; }
-    const at = ids.indexOf(rateMemberId);
-    rateMemberId = ids[(at + by + ids.length) % ids.length];
-    renderActiveTab();
-  }
-
-  function setRating(change, label) {
-    if (!session) return;
-    const member = session.members[rateMemberId];
-    if (!member) return;
-    pushUndo(`${label} for ${member.name}`, session);
-    change(member);
-    scheduleSave();
-    renderActiveTab();
-  }
-
-  function makeFavoriteButton(member, onClick) {
-    const b = el('button', `btn sm fav-btn ${member.favorite ? 'is-fav' : ''}`, member.favorite ? '♥' : '♡');
-    b.type = 'button';
-    b.title = member.favorite ? 'Remove from favorites' : 'Mark as a favorite. Favorites win ties.';
-    b.setAttribute('aria-label', `Favorite ${member.name}`);
-    b.setAttribute('aria-pressed', String(Boolean(member.favorite)));
-    b.addEventListener('click', onClick);
-    return b;
-  }
-
-  function toggleTag(tag) {
-    setRating((m) => {
-      const cur = Array.isArray(m.tags) ? m.tags : [];
-      m.tags = cur.includes(tag) ? cur.filter((t) => t !== tag) : [...cur, tag];
-    }, 'tag');
-  }
-
-  function runRateAction(action) {
-    if (!session) return;
-    const member = session.members[rateMemberId];
-    if (!member) return;
-    if (action.type === 'score') setRating((m) => { m.score = action.value; }, 'score');
-    else if (action.type === 'tier') setRating((m) => { m.score = tierToDefaultScore(action.value); }, 'tier');
-    else if (action.type === 'half') {
-      if (toggleHalf(member.score) !== member.score) setRating((m) => { m.score = toggleHalf(m.score); }, 'half point');
-    } else if (action.type === 'clear') {
-      if (member.score !== null) setRating((m) => { m.score = null; }, 'clear score');
-    } else if (action.type === 'move') moveRate(action.by);
-    else if (action.type === 'exit') closeRate();
-    else if (action.type === 'favorite') setRating((m) => { m.favorite = !m.favorite; }, 'favorite');
-    else if (action.type === 'note') {
-      const note = bodyEl.querySelector('.rate-note');
-      if (note) note.focus();
-    } else if (action.type === 'tag') {
-      const tag = (settings.tags || DEFAULT_TAGS)[action.index];
-      if (tag) toggleTag(tag);
+    to.push({ label: step.label, snapshot: JSON.stringify(session), at: view.at, tab: activeTab, who: view.who });
+    const { revision } = session;
+    session = migrateSession(JSON.parse(step.snapshot));
+    session.revision = revision;
+    if (back) {
+      if (step.at) view.at = step.at;
+      if (step.who) view.who = step.who;
+      // Show the screen where the change was made, so an undo is never invisible
+      if (step.tab && isStageScreen(activeTab)) activeTab = step.tab;
     }
+    view.picked.clear();
+    view.spot = null;
+    view.done = !allPictures().some((p) => !p.to);
+    scheduleSave();
+    showDrawerToast(`${back ? 'Undid' : 'Redid'}: ${step.label}`, 'info');
+    renderActiveTab();
   }
 
-  function handleRateKeys(event) {
-    if (!isRating() || !drawerOpen || activeTab !== 'session' || cropMemberId) return false;
-    if (!isPopoutOpen() && document.fullscreenElement) return false;
-    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false;
-    const action = rateKeyAction(event.code);
-    if (!action) return false;
-    // Enter on a focused button still presses that button
-    const first = typeof event.composedPath === 'function' ? event.composedPath()[0] : event.target;
-    if (event.code === 'Enter' && first && String(first.tagName).toUpperCase() === 'BUTTON') return false;
-    event.preventDefault();
-    event.stopPropagation();
-    runRateAction(action);
+  // --- Frame ---
+  const headEl = h('header', { className: 'fr-head' });
+  const screenEl = h('main', { className: 'fr-screen' });
+  const keysEl = h('footer', { className: 'fr-keys' });
+  const menuEl = h('div', { className: 'fr-menu', role: 'menu', hidden: true });
+  const helpEl = h('dialog', { className: 'fr-dialog', 'aria-label': 'All keys' });
+  const findEl = h('dialog', { className: 'fr-dialog fr-find', 'aria-label': 'Find' });
+  let dragging = false; // A drag redraws only its own part until it ends
+
+  function buildFrame() {
+    topBar.remove();
+    tabBar.remove();
+    drawer.classList.add('fr');
+    drawer.prepend(headEl);
+    bodyEl.before(screenEl);
+    bodyEl.classList.add('fr-page');
+    drawer.append(keysEl, menuEl, helpEl, findEl);
+    for (const dialog of [helpEl, findEl]) dialog.addEventListener('click', (e) => { if (e.target === dialog) dialog.close(); });
+    wireFind();
+    wireMouse();
+    addListener(document, 'fullscreenchange', () => {
+      if (document.fullscreenElement || !view.full) return;
+      view.full = false;
+      renderActiveTab();
+    });
+  }
+
+  function goTo(tab) {
+    if (isStageScreen(tab) && !session) tab = 'home';
+    if ((tab === 'rate' || tab === 'card') && !ratePeople().length) {
+      showDrawerToast('Give someone a picture first', 'info');
+      tab = 'sort';
+    }
+    view.zoom = false;
+    view.spot = null;
+    if (tab === 'sort') view.done = !allPictures().some((p) => !p.to);
+    if (tab === 'card' && view.full) setFullScreen(false);
+    activeTab = tab;
+    renderActiveTab();
+  }
+
+  const nextStep = () => stepOf(session);
+
+  function stageTitle(s) {
+    const roster = getRosterById(s.groupId);
+    const meta = s.meta || {};
+    return {
+      song: [meta.song || meta.videoTitle || 'Untitled stage', outfitLabel(s)].filter(Boolean).join(', '),
+      where: [roster && roster.name, meta.show, formatStageDate(meta.date)].filter(Boolean).join(', '),
+    };
+  }
+
+  function drawHead() {
+    const inStage = isStageScreen(activeTab) && session;
+    const brandBtn = h('button', { className: 'fr-logo', on: { click: () => goTo('home') }, 'aria-label': 'Fit Rater, all stages' }, 'Fit Rater', IS_TEST_COPY && h('em', { text: 'Test' }));
+    const tools = h('div', { className: 'fr-tools' });
+    if (inStage) {
+      const undo = undoStack[undoStack.length - 1];
+      const redo = redoStack[redoStack.length - 1];
+      tools.append(
+        h('button', { className: 'flat', text: 'Undo', disabled: !undo, title: undo ? `Undo ${undo.label} (Z)` : '', on: { click: () => timeTravel(true) } }),
+        h('button', { className: 'flat', text: 'Redo', disabled: !redo, title: redo ? `Redo ${redo.label} (Shift+Z)` : '', on: { click: () => timeTravel(false) } })
+      );
+    } else {
+      tools.append(h('button', { className: 'flat', text: 'Open files', on: { click: pickFiles } }));
+    }
+    tools.append(h('button', { className: 'flat', on: { click: openFind } }, 'Find ', key('/')));
+    if (!inStage) {
+      const nav = h('nav', { className: 'fr-steps', 'aria-label': 'Pages' }, PAGES.map(([id, label]) =>
+        h('button', { text: label, 'aria-current': activeTab === id ? 'page' : null, on: { click: () => goTo(id) } })));
+      headEl.className = 'fr-head is-pages';
+      headEl.replaceChildren(brandBtn, nav, tools);
+      return;
+    }
+    const { song, where } = stageTitle(session);
+    const list = allPictures();
+    const left = list.filter((p) => !p.to).length;
+    const people = ratePeople();
+    const rated = people.filter((id) => normalizeScore(session.members[id].score) !== null).length;
+    const count = { sort: left ? `${left} left` : 'done', rate: `${rated} of ${people.length}`, card: '' };
+    const steps = h('nav', { className: 'fr-steps', 'aria-label': 'Steps' }, STEPS.map(([id, label]) =>
+      h('button', { 'aria-current': activeTab === id ? 'page' : null, on: { click: () => goTo(id) } }, label, count[id] && h('span', { text: count[id] }))));
+    const title = h('button', { className: 'fr-what', title: 'Edit the song, show, date and members', 'aria-current': activeTab === 'stage' ? 'page' : null, on: { click: () => goTo('stage') } }, song, ' ', h('span', { className: 'sub', text: where }));
+    headEl.className = 'fr-head';
+    headEl.replaceChildren(brandBtn, title, steps, tools);
+  }
+
+  function drawKeys() {
+    const list = { sort: sortKeys, rate: rateKeys, card: cardKeys, home: homeKeys }[activeTab];
+    const hints = list ? list() : [['/', 'Find anything', openFind]];
+    keysEl.replaceChildren(
+      ...hints.map(([k, label, run]) => (run
+        ? h('button', { on: { click: run } }, key(k), label)
+        : h('span', {}, key(k), label))),
+      h('button', { className: 'push', on: { click: openHelp } }, key('?'), 'All keys')
+    );
+  }
+
+  // Draws the app's own screens. Returns false for a page that still uses the shared panel body.
+  function renderAppScreen(token) {
+    if (isStageScreen(activeTab) && !session) activeTab = 'home';
+    const draw = { home: drawHome, sort: drawSort, rate: drawRate, card: drawCard, stage: drawStage }[activeTab];
+    drawer.dataset.screen = activeTab;
+    drawer.classList.toggle('is-full', view.full && (activeTab === 'sort' || activeTab === 'rate'));
+    drawHead();
+    drawKeys();
+    renderStatusBanner();
+    renderPageBar();
+    closeMenu();
+    screenEl.classList.toggle('hidden', !draw);
+    bodyEl.classList.toggle('hidden', Boolean(draw));
+    if (!draw) return false;
+    if (isStageScreen(activeTab) && !picturesReady() && !stagePictures.size) {
+      screenEl.replaceChildren(h('p', { className: 'fr-wait', text: 'Loading the pictures…' }));
+      return true;
+    }
+    const scrolls = [...screenEl.querySelectorAll('[data-scroll]')].map((n) => [n.dataset.scroll, n.scrollLeft, n.scrollTop]);
+    const focused = shadow.activeElement && shadow.activeElement.dataset.focus;
+    draw(token);
+    for (const [name, x, y] of scrolls) {
+      const node = screenEl.querySelector(`[data-scroll="${name}"]`);
+      if (node) [node.scrollLeft, node.scrollTop] = [x, y];
+    }
+    const again = focused && screenEl.querySelector(`[data-focus="${focused}"]`);
+    if (again) again.focus({ preventScroll: true });
     return true;
   }
 
-  // Shows the part of a photo the crop picks, at any size, in a box of the given shape
-  function cropBox(tag, aspect, crop, full) {
-    const box = el(tag, `rate-crop ${full ? 'is-full' : ''}`);
-    box.style.aspectRatio = String(aspect);
-    const img = document.createElement('img');
-    img.alt = '';
-    img.draggable = false;
-    img.addEventListener('load', () => {
-      const w = img.naturalWidth;
-      const h = img.naturalHeight;
-      if (!(w > 0 && h > 0 && aspect > 0)) return;
-      const r = full
-        ? { sx: Math.min(0, (w - h * aspect) / 2), sy: Math.min(0, (h - w / aspect) / 2), sw: Math.max(w, h * aspect), sh: Math.max(h, w / aspect) }
-        : sourceRect(w, h, aspect, crop);
-      if (!(r.sw > 0 && r.sh > 0)) return;
-      img.style.width = `${(w / r.sw) * 100}%`;
-      img.style.height = `${(h / r.sh) * 100}%`;
-      img.style.left = `${(-r.sx / r.sw) * 100}%`;
-      img.style.top = `${(-r.sy / r.sh) * 100}%`;
+  function setFullScreen(on) {
+    view.full = on;
+    if (on && document.documentElement.requestFullscreen) document.documentElement.requestFullscreen().catch(() => {});
+    else if (!on && document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    renderActiveTab();
+  }
+
+  // --- Film strip: buttons are reused, because a stage can have a hundred of them ---
+  const stripButtons = new Map();
+
+  function filmStrip(list, { current, scope = [], badge, onPick, draggable, faded }) {
+    const inScope = new Set(scope);
+    const strip = h('div', { className: 'strip', 'data-scroll': 'strip' }, list.map((p, i) => {
+      let b = stripButtons.get(p.id);
+      if (!b) {
+        b = h('button', { tabindex: '-1' }, h('img', { alt: '', draggable: 'false' }), h('span', { className: 'st' }));
+        stripButtons.set(p.id, b);
+      }
+      // A picture that just came in may still be loading
+      if (thumbOf(p.id) && b.firstChild.src !== thumbOf(p.id)) b.firstChild.src = thumbOf(p.id);
+      const words = [i && list[i - 1].burst !== p.burst && 'gap', faded && p.to && 'done', inScope.has(p.id) && 'in', blurry.has(p.id) && 'blur'];
+      b.className = words.filter(Boolean).join(' ');
+      b.style.setProperty('--c', placeColor(p.to));
+      b.draggable = Boolean(draggable);
+      b.dataset.picture = p.id;
+      b.onclick = () => onPick(p.id);
+      if (p.id === current) b.setAttribute('aria-current', 'true');
+      else b.removeAttribute('aria-current');
+      b.setAttribute('aria-label', `Picture ${i + 1}${p.to ? `, ${placeName(p.to)}` : ''}`);
+      b.lastChild.textContent = badge(p);
+      return b;
+    }));
+    queueMicrotask(() => {
+      const now = strip.querySelector('[aria-current]');
+      if (now) strip.scrollLeft = now.offsetLeft - strip.clientWidth / 2 + now.offsetWidth / 2;
     });
-    box.appendChild(img);
-    return { box, img };
-  }
-
-  function heartShape() {
-    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    svg.setAttribute('viewBox', '0 0 100 100');
-    svg.setAttribute('aria-hidden', 'true');
-    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-    path.setAttribute('d', 'M50 90C16 66 5 50 5 32C5 17 16 8 28 8C38 8 46 13 50 22C54 13 62 8 72 8C84 8 95 17 95 32C95 50 84 66 50 90Z');
-    path.setAttribute('fill', '#e83e79');
-    path.setAttribute('stroke', '#ffffff');
-    path.setAttribute('stroke-width', '7');
-    path.setAttribute('stroke-linejoin', 'round');
-    path.setAttribute('paint-order', 'stroke');
-    svg.appendChild(path);
-    return svg;
-  }
-
-  // The members as small photos, for jumping between them
-  function makeRateMembers(token) {
-    const strip = el('div', 'rate-members');
-    const shape = { lookbook: 0.55, photocard: 0.9, musicshow: 1.5 }[panelLookName()];
-    for (const id of session.order) {
-      const m = session.members[id];
-      if (!m) continue;
-      const tier = scoreToTier(m.score);
-      const b = el('button', `rate-thumb ${tier ? `tier-${tier}` : ''} ${id === rateMemberId ? 'active' : ''}`);
-      b.type = 'button';
-      if (id === rateMemberId) b.setAttribute('aria-current', 'true');
-      const { box, img } = cropBox('span', shape, m.crop);
-      if (m.frameId) {
-        getThumbUrl(m.frameId).then((url) => {
-          if (token === renderToken && url) img.src = url;
-        }).catch(() => {});
-      } else box.replaceChildren(el('span', 'rate-empty', 'No photo'));
-      const label = el('span', 'rate-thumb-label');
-      label.append(el('span', '', m.name), el('span', '', m.score === null ? '' : formatRatingDisplay(m.score, settings.ratingMode)));
-      b.append(box, label);
-      b.addEventListener('click', () => openRate(id));
-      strip.appendChild(b);
-    }
     return strip;
   }
 
-  function renderRateView(token) {
-    const member = session.members[rateMemberId];
-    if (!member) {
-      closeRate();
-      return;
-    }
-    const card = el('div', 'card rate-card');
-    const button = (cls, label, onClick) => {
-      const b = el('button', `btn sm ${cls}`, label);
-      b.type = 'button';
-      b.addEventListener('click', onClick);
-      return b;
-    };
-
-    const look = panelLookName();
-    const styled = look !== 'classic';
-    const rateTopBar = el('div', 'rate-top-bar');
-    const who = el('div', 'row');
-    let ratedTotal = 0;
-    let memberTotal = 0;
-    for (const id of session.order) {
-      const m = session.members[id];
-      if (!m) continue;
-      memberTotal += 1;
-      if (normalizeScore(m.score) !== null) ratedTotal += 1;
-      const score = m.score === null ? '' : ` · ${formatRatingDisplay(m.score, settings.ratingMode)}`;
-      who.appendChild(button(id === rateMemberId ? 'active' : '', `${m.name}${score}`, () => openRate(id)));
-    }
-    rateTopBar.appendChild(who);
-    rateTopBar.appendChild(el('span', 'rate-progress', `${ratedTotal} / ${memberTotal} rated`));
-    if (!styled) card.appendChild(rateTopBar);
-
-    const rateLayout = el('div', 'rate-layout');
-    const photoCol = el('div', 'rate-photo-col');
-    const ctrlCol = el('div', 'rate-ctrl-col');
-    const scoreText = member.score === null ? '' : formatRatingDisplay(member.score, settings.ratingMode);
-    const headline = el('div', styled ? 'rate-headline' : 'row-between');
-    const nameEl = el('strong', styled ? 'rate-stage-name' : 'rate-name', member.name);
-    const scoreEl = el('strong', styled ? 'rate-stage-score' : 'rate-score', scoreText || (styled ? '' : 'Not rated'));
-    const tier = scoreToTier(member.score);
-    const stage = el('div', `rate-stage ${tier ? `tier-${tier}` : ''}`);
-    if (!styled) {
-      headline.append(nameEl, scoreEl);
-      ctrlCol.appendChild(headline);
-    }
-
-    // In a look the photo is cropped to its shape. Clicking it shows the whole frame.
-    const shape = { lookbook: 0.8, photocard: PHOTOCARD_PHOTO, musicshow: 1.08 }[look];
-    const stagePhoto = styled ? cropBox('button', shape, member.crop, rateFullFrame) : null;
-    if (styled) {
-      stage.style.setProperty('--shape', String(shape));
-      stagePhoto.box.type = 'button';
-      stagePhoto.box.setAttribute('aria-label', rateFullFrame ? 'Show the cropped photo' : 'Show the whole frame');
-      stagePhoto.box.title = stagePhoto.box.getAttribute('aria-label');
-      stagePhoto.box.addEventListener('click', () => {
-        rateFullFrame = !rateFullFrame;
-        renderActiveTab();
-      });
-      stage.appendChild(stagePhoto.box);
-      if (look === 'photocard') {
-        if (scoreText) scoreEl.prepend(heartShape());
-        stage.append(nameEl, scoreEl);
-        card.appendChild(makeRateMembers(token));
-        photoCol.appendChild(stage);
-      } else if (look === 'lookbook') {
-        const wrap = el('div', 'rate-stage-wrap');
-        const side = el('div', 'rate-side');
-        side.appendChild(makeRateMembers(token));
-        wrap.append(stage, side);
-        photoCol.append(wrap, nameEl);
-        headline.appendChild(scoreEl);
-        ctrlCol.appendChild(headline);
-      } else {
-        headline.append(nameEl, scoreEl);
-        photoCol.append(stage, headline);
+  // The big picture, with click to zoom and move to look around
+  function stageBox(id, { extras = [], canZoom = true } = {}) {
+    const box = h('div', { className: `shot ${view.zoom && canZoom ? 'zoom' : ''}` });
+    const picture = stagePictures.get(id);
+    if (!picture || picture.missing) box.append(h('p', { className: 'fr-wait', text: 'This picture is not stored in this browser.' }));
+    else {
+      const img = bigPicture(id);
+      img.alt = 'The picture you are looking at';
+      img.style.transformOrigin = view.zoomAt;
+      box.append(img);
+      if (canZoom) {
+        const lookAt = (e) => {
+          const r = box.getBoundingClientRect();
+          view.zoomAt = `${((e.clientX - r.left) / r.width) * 100}% ${((e.clientY - r.top) / r.height) * 100}%`;
+          img.style.transformOrigin = view.zoomAt;
+        };
+        img.onclick = (e) => {
+          view.zoom = !view.zoom;
+          lookAt(e);
+          box.classList.toggle('zoom', view.zoom);
+        };
+        box.addEventListener('pointermove', (e) => { if (view.zoom) lookAt(e); });
       }
     }
+    box.append(...extras.filter(Boolean));
+    return box;
+  }
 
-    if (member.frameId) {
-      const hasOrig = Boolean(member.originalFrameId);
-      const showFrameId = hasOrig && rateShowOriginal ? member.originalFrameId : member.frameId;
-      const img = styled ? stagePhoto.img : document.createElement('img');
-      img.alt = member.name;
-      if (!styled) {
-        img.className = 'rate-photo';
-        photoCol.appendChild(img);
-      }
-      if (rateImage.frameId === showFrameId) img.src = rateImage.url;
-      else {
-        SessionStore.getFrame(showFrameId).then((rec) => {
-          if (token !== renderToken || !rec || !(rec.blob instanceof Blob)) return;
-          clearRateImage();
-          rateImage = { frameId: showFrameId, url: makeObjectUrl(rec.blob) };
-          img.src = rateImage.url;
-        }).catch((err) => logStatus(`Could not load the photo: ${err.message}`, 'warn'));
-      }
-      if (hasOrig) {
-        const flipBtn = button(rateShowOriginal ? 'active' : '', rateShowOriginal ? 'Showing: Original (click for Enhanced)' : 'Showing: Enhanced (click for Original)', () => {
-          rateShowOriginal = !rateShowOriginal;
-          renderActiveTab();
-        });
-        flipBtn.style.marginTop = '6px';
-        photoCol.appendChild(flipBtn);
-      }
-    } else if (styled) {
-      stagePhoto.box.replaceChildren(el('span', 'rate-empty', 'No photo yet'));
-      stagePhoto.box.disabled = true;
-    } else {
-      photoCol.appendChild(el('div', 'rate-photo rate-empty muted', 'No photo yet'));
+  // --- Menu at the pointer ---
+  function openMenu(e, title, items) {
+    e.preventDefault();
+    menuEl.replaceChildren(
+      title ? h('p', { className: 'sub', text: title }) : '',
+      ...items.filter(Boolean).map(([label, run, hint, color]) =>
+        h('button', { role: 'menuitem', style: color ? { '--c': color, '--k': '#161616' } : {}, on: { click: () => { closeMenu(); run(); } } }, label, hint && key(hint)))
+    );
+    menuEl.hidden = false;
+    menuEl.style.left = `${Math.max(4, Math.min(e.clientX, window.innerWidth - menuEl.offsetWidth - 8))}px`;
+    menuEl.style.top = `${Math.max(4, Math.min(e.clientY, window.innerHeight - menuEl.offsetHeight - 8))}px`;
+  }
+
+  function closeMenu() {
+    menuEl.hidden = true;
+  }
+
+  // --- All keys ---
+  function openHelp() {
+    const table = (title, rows) => h('section', {}, h('h3', { text: title }), h('dl', {}, rows.map(([k, text]) => [h('dt', {}, k.split(' or ').map((x, i) => [i ? ' or ' : '', key(x)])), h('dd', { text })])));
+    helpEl.replaceChildren(
+      h('div', { className: 'row' }, h('h2', { text: 'All keys' }), h('button', { className: 'push', text: 'Close', on: { click: () => helpEl.close() } })),
+      h('div', { className: 'fr-helpgrid' },
+        table('Sort', [['1 to 9', 'Give the outlined pictures to a member'], ['Shift + number', 'Only this shot, or the whole burst when bursts are off'], ['0', 'Group picture'], ['X', 'Skip. Skipped pictures are kept'], ['← or →', 'Shot by shot'], ['↑ or ↓', 'Burst by burst'], ['Space', 'Put it on the card'], ['B', 'Whole bursts on or off'], ['G', 'Grid, to select many at once'], ['Backspace', 'Back to unsorted']]),
+        table('Rate', [['1 to 0', 'Score. 0 is 10'], ['8 then 5', 'Makes 8.5'], ['↑ or ↓', 'Half a point'], ['← or →', 'Pictures of this member'], ['Space', 'Put it on the card'], ['M', 'Make it the main picture'], ['C', 'Compare two pictures'], ['V', 'See all pictures'], ['Q to K', 'Tags'], ['L', 'Favorite'], ['N', 'Note'], ['Backspace', 'Clear the score']]),
+        table('Card', [['← or →', 'Other versions, or other pictures for the one you clicked'], ['1 to 5', 'Pictures of each member'], ['T', 'Group picture on top'], ['O', 'One card per member'], ['Enter', 'Copy the picture'], ['S', 'Save the PNG']]),
+        table('Everywhere', [['Enter', 'The next step'], ['Z', 'Undo'], ['Shift + Z', 'Redo'], ['F', 'Full screen'], ['/ or Ctrl + K', 'Find anything'], ['Esc', 'Back out of what is open']])),
+      h('p', { className: 'sub', text: 'Click a picture to zoom in. Right-click it for a menu. Drag pictures from the strip or the grid onto a member.' })
+    );
+    helpEl.showModal();
+  }
+
+  // --- Find ---
+  const findBox = h('input', { type: 'text', className: 'fr-findbox', placeholder: 'Type a member, a stage or an action', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Find' });
+  const foundEl = h('div', { className: 'fr-found' });
+  let findStages = [];
+  let found = [];
+  let foundAt = 0;
+
+  function findActions() {
+    const list = [];
+    const add = (label, run, hint = '') => list.push({ label, run, hint });
+    if (session) {
+      const inStep = (tab, run) => () => { goTo(tab); if (activeTab === tab) run(); };
+      for (const id of ratePeople()) add(`Rate ${placeName(id)}`, inStep('rate', () => showPerson(id)));
+      memberIds().forEach((id, i) => add(`Send to ${placeName(id)}`, () => { if (activeTab !== 'sort') goTo('sort'); else sortTo(id); }, MEMBER_KEYS[i]));
+      const blurryLeft = allPictures().filter((p) => !p.to && blurry.has(p.id)).length;
+      if (blurryLeft) add(`Skip ${blurryLeft} blurry pictures`, inStep('sort', skipBlurry));
+      add('Go to Sort', () => goTo('sort'));
+      add('Go to Rate', () => goTo('rate'));
+      add('Go to Card', () => goTo('card'));
+      add('Edit song, show, date and members', () => goTo('stage'));
+      add('Grid of all pictures', inStep('sort', () => showGrid(true)), 'G');
+      for (const v of CARD_VERSIONS) add(`Card: ${v.name}`, inStep('card', () => useVersion(v)));
+      add('One card per member', inStep('card', () => setCard({ cardEach: !settings.cardEach })), 'O');
+      add('Copy the card', inStep('card', copyCard), 'Enter');
+      add('Save the card as PNG', inStep('card', saveCard), 'S');
+      add('Full screen', () => setFullScreen(!view.full), 'F');
+      add('Undo', () => timeTravel(true), 'Z');
+      add('Redo', () => timeTravel(false), 'Shift + Z');
     }
-
-    const scores = el('div', styled ? 'rate-scores' : 'row');
-    const whole = member.score === null ? 0 : Math.floor(member.score);
-    for (let n = 1; n <= 10; n++) {
-      const b = button(`${whole === n ? 'active' : ''} ${n <= whole ? 'on' : ''}`, String(n), () => runRateAction({ type: 'score', value: n }));
-      b.style.setProperty('--n', String(n));
-      scores.appendChild(b);
+    for (const [id, label] of PAGES) add(`Open ${label}`, () => goTo(id));
+    add('Open files', pickFiles);
+    add('Back up everything', () => goTo('settings'));
+    add('All keys', openHelp, '?');
+    for (const s of findStages) {
+      const { song, where } = stageTitle(s);
+      add(`Stage: ${[song, where].filter(Boolean).join(', ')}`, () => openSavedSession(s.videoId));
     }
-    const halfBtn = button(styled && member.score !== null && member.score % 1 ? 'active' : '', '+.5', () => runRateAction({ type: 'half' }));
-    if (!styled) scores.appendChild(halfBtn);
-    ctrlCol.appendChild(scores);
+    return list;
+  }
 
-    const tiers = el('div', styled ? 'rate-tiers' : 'row');
-    for (const t of ['S', 'A', 'B', 'C', 'D']) {
-      const activeCls = scoreToTier(member.score) === t ? 'active' : '';
-      tiers.appendChild(button(`tier-btn tier-btn-${t} ${activeCls}`, t, () => runRateAction({ type: 'tier', value: t })));
-    }
-    const clearBtn = button('', 'Clear', () => runRateAction({ type: 'clear' }));
-    tiers.appendChild(styled ? halfBtn : clearBtn);
-    if (look === 'lookbook') headline.appendChild(tiers);
-    else ctrlCol.appendChild(tiers);
+  function drawFound() {
+    const words = normalizeText(findBox.value).split(' ').filter(Boolean);
+    found = findActions().filter(({ label }) => words.every((w) => normalizeText(label).includes(w))).slice(0, 60);
+    foundAt = clamp(foundAt, 0, Math.max(0, found.length - 1));
+    foundEl.replaceChildren(...(found.length
+      ? found.map((f, i) => h('button', { className: i === foundAt ? 'on' : '', tabindex: '-1', on: { click: () => runFound(i) } }, h('span', { text: f.label }), f.hint && key(f.hint)))
+      : [h('p', { className: 'sub', text: 'Nothing matches.' })]));
+    const on = foundEl.querySelector('.on');
+    if (on) on.scrollIntoView({ block: 'nearest' });
+  }
 
-    const tagRow = el('div', 'row');
-    const memberTags = Array.isArray(member.tags) ? member.tags : [];
-    const presets = settings.tags || DEFAULT_TAGS;
-    [...presets, ...memberTags.filter((t) => !presets.includes(t))].forEach((tag, i) => {
-      const key = i < presets.length && RATE_TAG_KEYS[i];
-      const pill = el('button', `tag-pill ${memberTags.includes(tag) ? 'selected' : ''}`, key ? `${key} · ${tag}` : tag);
-      pill.type = 'button';
-      pill.addEventListener('click', () => toggleTag(tag));
-      tagRow.appendChild(pill);
-    });
-    ctrlCol.appendChild(tagRow);
+  function runFound(i) {
+    findEl.close();
+    if (found[i]) found[i].run();
+  }
 
-    const note = document.createElement('input');
-    note.type = 'text';
-    note.className = 'rate-note';
-    note.placeholder = 'Short outfit note…';
-    note.value = member.note || '';
-    note.addEventListener('input', () => {
-      pushUndoOnce(`note:${rateMemberId}`, `note for ${member.name}`);
-      member.note = note.value;
-      scheduleSave();
-    });
-    // Typing keys are left alone, so Enter and Escape are handled here to get back to rating
-    note.addEventListener('keydown', (e) => {
-      if (e.key !== 'Enter' && e.key !== 'Escape') return;
+  function openFind() {
+    findBox.value = '';
+    foundAt = 0;
+    drawFound();
+    findEl.showModal();
+    findBox.focus();
+    SessionStore.listSessions().then((all) => {
+      findStages = all.filter((s) => !isUntouchedSession(s));
+      if (findEl.open) drawFound();
+    }).catch(() => {});
+  }
+
+  function wireFind() {
+    findEl.append(findBox, foundEl);
+    findBox.addEventListener('input', () => { foundAt = 0; drawFound(); });
+    findBox.addEventListener('keydown', (e) => {
+      const by = { ArrowDown: 1, ArrowUp: -1 }[e.code];
+      if (by && found.length) {
+        foundAt = (foundAt + by + found.length) % found.length;
+        drawFound();
+      } else if (e.code === 'Enter' || e.code === 'NumpadEnter') runFound(foundAt);
+      else return;
       e.preventDefault();
-      e.stopPropagation();
-      note.blur();
     });
-    ctrlCol.appendChild(note);
-
-    const nav = el('div', 'row rate-nav');
-    nav.appendChild(button('', styled ? 'Previous' : '← Previous', () => moveRate(-1)));
-    nav.appendChild(button('primary', styled ? 'Next' : 'Next →', () => moveRate(1)));
-    nav.appendChild(makeFavoriteButton(member, () => runRateAction({ type: 'favorite' })));
-    if (member.frameId) {
-      nav.appendChild(button('', 'Crop', () => {
-        cropMemberId = rateMemberId;
-        renderActiveTab();
-      }));
-    }
-    if (styled) nav.appendChild(clearBtn);
-    nav.appendChild(button('', 'Done', closeRate));
-    ctrlCol.appendChild(nav);
-    if (styled) ctrlCol.appendChild(el('span', 'rate-progress', `${ratedTotal} / ${memberTotal} rated`));
-    if (look === 'musicshow') ctrlCol.appendChild(makeRateMembers(token));
-    ctrlCol.appendChild(el('div', 'muted', '1–9 score, 0 is 10, . half point, S–D tier, letters tag, ← → member, L favorite, N note, Esc done'));
-    rateLayout.append(photoCol, ctrlCol);
-    card.appendChild(rateLayout);
-    bodyEl.appendChild(card);
-    const strip = card.querySelector('.rate-members');
-    const current = strip && strip.querySelector('.rate-thumb.active');
-    if (current) {
-      const s = strip.getBoundingClientRect();
-      const c = current.getBoundingClientRect();
-      strip.scrollLeft += c.left + c.width / 2 - s.left - s.width / 2;
-      strip.scrollTop += c.top + c.height / 2 - s.top - s.height / 2;
-    }
   }
 
-  let activeCropRedraw = null;
+  // --- Mouse: dragging pictures onto a member, and closing menus ---
+  let draggedPictures = null;
 
-  function handleCropKeys(event) {
-    if (!drawerOpen || activeTab !== 'session' || !cropMemberId || !session) return false;
-    const member = session.members[cropMemberId];
-    if (!member || !member.frameId) return false;
-    const key = event.key;
-    const step = event.shiftKey ? 0.05 : 0.01;
-    const c = normalizeCrop(member.crop);
-    let next = null;
-    if (key === 'ArrowLeft') { next = normalizeCrop({ ...c, fx: c.fx - step }); }
-    else if (key === 'ArrowRight') { next = normalizeCrop({ ...c, fx: c.fx + step }); }
-    else if (key === 'ArrowUp') { next = normalizeCrop({ ...c, fy: c.fy - step }); }
-    else if (key === 'ArrowDown') { next = normalizeCrop({ ...c, fy: c.fy + step }); }
-    else if (key === '+' || key === '=') { next = normalizeCrop({ ...c, zoom: c.zoom + 0.1 }); }
-    else if (key === '-' || key === '_') { next = normalizeCrop({ ...c, zoom: c.zoom - 0.1 }); }
-    else if (key === '0') { next = { fx: 0.5, fy: 0.35, zoom: 1 }; }
-    else if (key === 'Enter') {
-      event.preventDefault();
-      event.stopPropagation();
-      const withPhotos = session.order.filter((id) => session.members[id] && session.members[id].frameId);
-      const curIdx = withPhotos.indexOf(cropMemberId);
-      const nextId = curIdx >= 0 && curIdx + 1 < withPhotos.length ? withPhotos[curIdx + 1] : '';
-      cropMemberId = nextId;
-      activeCropRedraw = null;
-      renderActiveTab();
-      return true;
-    }
-    if (!next) return false;
-    pushUndoOnce(`crop:${cropMemberId}`, `crop ${member.name}`);
-    member.crop = next;
-    event.preventDefault();
-    event.stopPropagation();
-    if (typeof activeCropRedraw === 'function') activeCropRedraw();
-    scheduleSave();
-    return true;
-  }
-
-  async function renderCropper(container, member, token) {
-    const memberId = cropMemberId;
-    let frame;
-    try {
-      frame = await SessionStore.getFrame(member.frameId);
-    } catch (err) {
-      if (token !== renderToken) return;
-      container.appendChild(el('div', 'muted', `Could not load frame: ${err.message}`));
-      return;
-    }
-    if (token !== renderToken) return;
-    if (!frame || !(frame.blob instanceof Blob)) {
-      container.appendChild(el('div', 'muted', 'Frame image missing from IndexedDB.'));
-      return;
-    }
-    let img;
-    try {
-      img = await loadImageFromBlob(frame.blob);
-    } catch (err) {
-      if (token !== renderToken) return;
-      container.appendChild(el('div', 'muted', `Could not decode frame image: ${err.message}`));
-      return;
-    }
-    if (token !== renderToken || !session) return;
-    const aspect = memberPhotoAspect(session, settings, memberId);
-
-    const previewW = isPopoutOpen() ? Math.round(Math.min(540, 620 * aspect)) : 280;
-    const previewH = Math.round(previewW / aspect);
-
-    const wrap = el('div', 'crop-wrap');
-    const hdr = el('div', 'row-between');
-    hdr.style.width = '100%';
-    hdr.appendChild(el('strong', '', `Crop: ${member.name}`));
-    const doneBtn = el('button', 'btn sm primary', 'Done');
-    doneBtn.type = 'button';
-    doneBtn.addEventListener('click', () => {
-      cropMemberId = '';
-      activeCropRedraw = null;
-      renderActiveTab();
-    });
-    hdr.appendChild(doneBtn);
-    wrap.appendChild(hdr);
-
-    const cropLayout = el('div', 'crop-layout');
-    const canvas = document.createElement('canvas');
-    canvas.className = 'crop-canvas';
-    canvas.width = previewW;
-    canvas.height = previewH;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) {
-      wrap.appendChild(el('div', 'muted', 'Canvas 2D context unavailable.'));
-      container.appendChild(wrap);
-      return;
-    }
-    cropLayout.appendChild(canvas);
-
-    const ctrlSide = el('div', 'rate-ctrl-col');
-    const zoomLabel = el('div', 'muted', '');
-    const controls = el('div', 'row');
-    const zoomRange = document.createElement('input');
-    zoomRange.type = 'range';
-    zoomRange.min = '1';
-    zoomRange.max = '4';
-    zoomRange.step = '0.05';
-    zoomRange.value = String(normalizeCrop(member.crop).zoom);
-    zoomRange.style.width = '160px';
-
-    const resetBtn = el('button', 'btn sm', 'Reset');
-    resetBtn.type = 'button';
-    controls.appendChild(el('span', 'muted', 'Zoom'));
-    controls.appendChild(zoomRange);
-    controls.appendChild(resetBtn);
-    ctrlSide.appendChild(controls);
-    ctrlSide.appendChild(zoomLabel);
-    ctrlSide.appendChild(el('div', 'muted', 'Drag to pan · Arrows nudge (Shift fast) · +/- zoom · 0 reset · Enter next'));
-    cropLayout.appendChild(ctrlSide);
-    wrap.appendChild(cropLayout);
-
-    const undoPoint = () => pushUndoOnce(`crop:${memberId}`, `crop ${member.name}`);
-    const draw = () => {
-      const c = normalizeCrop(member.crop);
-      const imgW = img.naturalWidth || img.width;
-      const imgH = img.naturalHeight || img.height;
-      if (!imgW || !imgH) return;
-      const sr = sourceRect(imgW, imgH, aspect, c);
-      ctx.clearRect(0, 0, previewW, previewH);
-      ctx.drawImage(img, sr.sx, sr.sy, sr.sw, sr.sh, 0, 0, previewW, previewH);
-      zoomRange.value = String(c.zoom);
-      zoomLabel.textContent = `${c.zoom.toFixed(2)}× · fx ${c.fx.toFixed(2)} · fy ${c.fy.toFixed(2)}`;
+  function wireMouse() {
+    const memberAt = (e) => draggedPictures && e.target.closest && e.target.closest('[data-place]');
+    const unmark = (but) => {
+      for (const n of screenEl.querySelectorAll('.over')) if (n !== but) n.classList.remove('over');
     };
-
-    const pointers = new Map();
-    let lastPinchDist = null;
-    let lastX = 0;
-    let lastY = 0;
-
-    function getPinchDist() {
-      const pts = Array.from(pointers.values());
-      if (pts.length < 2) return null;
-      return Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
-    }
-
-    canvas.addEventListener('pointerdown', (e) => {
-      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      lastX = e.clientX;
-      lastY = e.clientY;
-      lastPinchDist = pointers.size >= 2 ? getPinchDist() : null;
-      try { canvas.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
+    drawer.addEventListener('click', (e) => {
+      if (!e.composedPath().includes(menuEl)) closeMenu();
+      // A clicked button would otherwise answer Space and Enter instead of the screen
+      const button = e.detail > 0 && e.target.closest && e.target.closest('button, summary');
+      if (button && [headEl, screenEl, keysEl].some((part) => part.contains(button))) button.blur();
     });
-    canvas.addEventListener('pointermove', (e) => {
-      if (!pointers.has(e.pointerId)) return;
-      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-      const c = normalizeCrop(member.crop);
-
-      if (pointers.size >= 2) {
-        const dist = getPinchDist();
-        if (lastPinchDist && dist) {
-          const factor = dist / lastPinchDist;
-          undoPoint();
-          member.crop = normalizeCrop({ ...c, zoom: c.zoom * factor });
-          draw();
-          scheduleSave();
-        }
-        lastPinchDist = dist;
+    screenEl.addEventListener('dragstart', (e) => {
+      const from = e.target.closest && e.target.closest('[data-picture]');
+      draggedPictures = from && activeTab === 'sort' ? picturesToDrag(from.dataset.picture) : null;
+      if (!draggedPictures) {
+        e.preventDefault();
         return;
       }
-
-      const dx = e.clientX - lastX;
-      const dy = e.clientY - lastY;
-      lastX = e.clientX;
-      lastY = e.clientY;
-      const sensitivity = 0.0028 / c.zoom;
-      undoPoint();
-      member.crop = normalizeCrop({
-        fx: c.fx - dx * sensitivity,
-        fy: c.fy - dy * sensitivity,
-        zoom: c.zoom,
-      });
-      draw();
-      scheduleSave();
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', plural(draggedPictures.length, 'picture'));
     });
-    const endDrag = (e) => {
-      pointers.delete(e.pointerId);
-      if (pointers.size < 2) lastPinchDist = null;
-      if (pointers.size === 1) {
-        const remaining = Array.from(pointers.values())[0];
-        lastX = remaining.x;
-        lastY = remaining.y;
-      }
-    };
-    canvas.addEventListener('pointerup', endDrag);
-    canvas.addEventListener('pointercancel', endDrag);
-    canvas.addEventListener('lostpointercapture', endDrag);
-
-    canvas.addEventListener('wheel', (e) => {
+    screenEl.addEventListener('dragover', (e) => {
+      const to = memberAt(e);
+      unmark(to);
+      if (!to) return;
       e.preventDefault();
-      const c = normalizeCrop(member.crop);
-      const delta = e.deltaY < 0 ? 0.12 : -0.12;
-      undoPoint();
-      member.crop = normalizeCrop({ ...c, zoom: c.zoom + delta });
-      draw();
-      scheduleSave();
-    }, { passive: false });
-
-    zoomRange.addEventListener('input', () => {
-      const c = normalizeCrop(member.crop);
-      undoPoint();
-      member.crop = normalizeCrop({ ...c, zoom: Number(zoomRange.value) });
-      draw();
-      scheduleSave();
+      to.classList.add('over');
     });
-
-    resetBtn.addEventListener('click', () => {
-      undoPoint();
-      member.crop = { fx: 0.5, fy: 0.35, zoom: 1 };
-      draw();
-      scheduleSave();
+    screenEl.addEventListener('drop', (e) => {
+      const to = memberAt(e);
+      if (to) {
+        e.preventDefault();
+        putPictures(to.dataset.place, draggedPictures);
+      }
+      draggedPictures = null;
+      unmark();
     });
+    screenEl.addEventListener('dragend', () => {
+      draggedPictures = null;
+      unmark();
+    });
+  }
 
-    activeCropRedraw = draw;
-    draw();
-    container.prepend(wrap);
+  // --- Keys ---
+  function handleAppKeys(event) {
+    if (helpEl.open || findEl.open) return;
+    const target = event.composedPath()[0];
+    const typing = target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName) && !/^(range|checkbox|radio|color|button)$/.test(target.type);
+    const { code } = event;
+    const done = (run) => {
+      event.preventDefault();
+      event.stopPropagation();
+      run();
+    };
+    if ((event.ctrlKey || event.metaKey) && code === 'KeyK') return done(openFind);
+    if (typing) {
+      if (code === 'Escape' || (code === 'Enter' && target.dataset.focus === 'note')) done(() => target.blur());
+      return;
+    }
+    if (event.ctrlKey || event.metaKey) {
+      if (code === 'KeyZ' && session) done(() => timeTravel(!event.shiftKey));
+      else if (code === 'KeyY' && session) done(() => timeTravel(false));
+      else if (code === 'KeyA' && activeTab === 'sort' && view.grid) done(pickAll);
+      return;
+    }
+    if (event.altKey) return;
+    if (event.key === '?') return done(openHelp);
+    if (event.key === '/') return done(openFind);
+    if (code === 'Escape') {
+      const back = !menuEl.hidden ? closeMenu : escapeFrom();
+      if (back) done(back);
+      return;
+    }
+    if (target && target.type === 'range' && /^Arrow/.test(code)) return;
+    const onButton = target && /^(BUTTON|A|SUMMARY)$/.test(target.tagName);
+    if (onButton && (code === 'Enter' || code === 'Space')) return;
+    if (activeTab === 'home') {
+      if (code === 'Enter' && homeNext) done(homeNext);
+      return;
+    }
+    if (!isStageScreen(activeTab)) return;
+    if (code === 'KeyZ') return done(() => timeTravel(!event.shiftKey));
+    const run = { sort: sortKey, rate: rateKey, card: cardKey, stage: stageKey }[activeTab](event, code);
+    if (run && (!event.repeat || /^Arrow/.test(code))) done(run);
+    else if (run) event.preventDefault();
+  }
+
+  // What Escape does here, or null
+  function escapeFrom() {
+    if (view.spot) return () => { view.spot = null; renderActiveTab(); };
+    if (view.zoom) return () => { view.zoom = false; renderActiveTab(); };
+    if (view.full) return () => setFullScreen(false);
+    if (activeTab === 'sort' && view.grid) return view.picked.size ? () => { view.picked.clear(); renderActiveTab(); } : () => showGrid(false);
+    if (activeTab === 'rate' && view.look !== 'one') return () => { view.look = 'one'; renderActiveTab(); };
+    if (activeTab === 'stage') return () => goTo(nextStep() === 'stage' ? 'home' : nextStep());
+    return null;
+  }
+
+  const digitOf = (code) => {
+    const m = /^(?:Digit|Numpad)([0-9])$/.exec(code);
+    return m ? Number(m[1]) : null;
+  };
+
+  // The userscript calls these when a stage opens or closes
+  function closeAppViews() {
+    resetView();
+    redoStack.length = 0;
+    enhancePendingPreview = null;
+    forgetPictures();
   }
 
   // =========================================================================
@@ -9637,7 +9509,7 @@
     return chars.slice(0, lo).join('') + ellipsis;
   }
 
-  async function renderCard(session, settings, rosterName) {
+  async function renderCard(session, settings, rosterName, { scale = 1, small = false } = {}) {
     if (document.fonts && document.fonts.ready) {
       await document.fonts.ready;
     }
@@ -9655,14 +9527,17 @@
 
     setTierCuts(settings.tierCuts);
     const theme = resolveCardTheme(settings);
-    const layout = solveGrid(visibleMembers.length, settings.cardAspect, settings.cardColumns);
-    const { preset, tiles, tileAspect } = layout;
+    const layout = solveGrid(visibleMembers.length, cardShape(settings), settings.cardColumns);
+    const { preset, tiles } = layout;
 
     const canvas = document.createElement('canvas');
-    canvas.width = preset.width;
-    canvas.height = preset.height;
+    canvas.width = preset.width * scale;
+    canvas.height = preset.height * scale;
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Card Canvas 2D context unavailable.');
+    ctx.scale(scale, scale);
+    ctx.imageSmoothingQuality = 'high';
+    canvas.spots = [];
 
     // Background gradient
     const bgGrad = ctx.createLinearGradient(0, 0, preset.width, preset.height);
@@ -9717,7 +9592,7 @@
     const padX = preset.margin + 4;
     const groupTitle = rosterName || session.groupId || 'K-Pop Fit Rater';
     const songTitle = (session.meta && session.meta.song) || '';
-    const isSquare = settings.cardAspect === '1:1';
+    const isSquare = cardShape(settings) === '1:1';
 
     ctx.textBaseline = 'top';
     ctx.fillStyle = theme.text;
@@ -9789,22 +9664,7 @@
       ctx.textAlign = 'left';
     }
 
-    // Load images for tiles
-    const imageMap = new Map();
-    await Promise.all(
-      visibleMembers.map(async (m) => {
-        if (!m.frameId) return;
-        try {
-          const rec = await SessionStore.getFrame(m.frameId);
-          if (rec && rec.blob instanceof Blob) {
-            const img = await loadImageFromBlob(rec.blob);
-            imageMap.set(m.id, img);
-          }
-        } catch (_) {
-          // Leave missing -> placeholder
-        }
-      })
-    );
+    const pictures = await loadCardPictures(session, visibleMembers.map((m) => m.id), settings, small);
 
     // Draw member tiles
     for (let i = 0; i < tiles.length; i++) {
@@ -9813,16 +9673,12 @@
       const tier = scoreToTier(member.score);
       // Tier colors would give the scores away when they are hidden
       const borderColor = !settings.showScores || !tier ? tierBorderColor(null) : tier === 'A' ? theme.accent : tierBorderColor(tier);
-      const img = imageMap.get(member.id);
 
       ctx.save();
       roundRectPath(ctx, tile.x, tile.y, tile.w, tile.h, 20);
       ctx.clip();
 
-      if (img) {
-        const sr = sourceRect(img.naturalWidth || img.width, img.naturalHeight || img.height, tileAspect, member.crop);
-        ctx.drawImage(img, sr.sx, sr.sy, sr.sw, sr.sh, tile.x, tile.y, tile.w, tile.h);
-      } else {
+      if (!drawPictures(ctx, pictures.get(member.id), tile, settings, member.id, canvas.spots)) {
         ctx.fillStyle = theme.empty;
         ctx.fillRect(tile.x, tile.y, tile.w, tile.h);
         ctx.fillStyle = '#52525b';
@@ -9949,6 +9805,73 @@
     return canvas;
   }
 
+  // --- Pictures on a card ---
+  // Decoded pictures stay ready while a card is open, so it can be redrawn as you drag
+  const cardImages = new Map(); // id, or id with ' small', to a promise of an ImageBitmap
+  const CARD_IMAGES_KEPT = 48;
+
+  function cardImage(id, small) {
+    const key = small ? `${id} small` : id;
+    let image = cardImages.get(key);
+    cardImages.delete(key);
+    if (!image) {
+      image = (async () => {
+        const rec = (small && await SessionStore.getThumb(id)) || await SessionStore.getFrame(id);
+        return rec && rec.blob instanceof Blob ? createImageBitmap(rec.blob) : null;
+      })().catch(() => null);
+    }
+    cardImages.set(key, image); // Last again, so the ones not used for longest go first
+    const big = [...cardImages.keys()].filter((k) => !k.endsWith(' small'));
+    for (const old of big.slice(0, Math.max(0, big.length - CARD_IMAGES_KEPT))) {
+      cardImages.delete(old);
+    }
+    return image;
+  }
+
+  function dropCardImages() {
+    cardImages.clear();
+  }
+
+  // Loads what a card shows of each member: Map of member id (or the group pile) to pictures
+  async function loadCardPictures(session, places, settings, small) {
+    const list = pictureList(session, pictureTime);
+    const count = settings.cardArrange === 'one' ? 1 : settings.cardPictures;
+    const out = new Map();
+    await Promise.all(places.map(async (place) => {
+      const ids = cardPictures(session, place, place === GROUP_PILE ? 1 : count, list, isBlurryPicture);
+      const pictures = await Promise.all(ids.map(async (id) => ({ id, image: await cardImage(id, small), crop: pictureCrop(session, id, list) })));
+      out.set(place, pictures.filter((p) => p.image));
+    }));
+    return out;
+  }
+
+  // Draws one member's pictures into their box. Returns false when there are none.
+  // Where each one landed is noted in `spots`, in card pixels, so the app can tell what was clicked.
+  function drawPictures(ctx, pictures, box, settings, place, spots) {
+    if (!pictures || !pictures.length || !(box.w > 0 && box.h > 0)) return false;
+    const boxes = splitPictures(settings.cardArrange, pictures.length, box, clamp(box.w * 0.008, 2, 5));
+    pictures.slice(0, boxes.length).forEach(({ id, image, crop }, i) => {
+      const b = boxes[i];
+      const sr = sourceRect(image.width, image.height, b.w / b.h, crop);
+      ctx.drawImage(image, sr.sx, sr.sy, sr.sw, sr.sh, b.x, b.y, b.w, b.h);
+      if (!spots) return;
+      const at = ctx.getTransform();
+      const corners = [[b.x, b.y], [b.x + b.w, b.y], [b.x, b.y + b.h], [b.x + b.w, b.y + b.h]]
+        .map(([x, y]) => [at.a * x + at.c * y + at.e, at.b * x + at.d * y + at.f]);
+      const xs = corners.map((c) => c[0]);
+      const ys = corners.map((c) => c[1]);
+      const x = Math.min(...xs) / ctx.canvas.width;
+      const y = Math.min(...ys) / ctx.canvas.height;
+      spots.push({
+        place, i, id, x, y,
+        w: Math.max(...xs) / ctx.canvas.width - x,
+        h: Math.max(...ys) / ctx.canvas.height - y,
+        shape: b.w / b.h,
+      });
+    });
+    return true;
+  }
+
   // Writes one line, shrinking it to fit before cutting it. Returns the size used.
   function fitText(ctx, text, x, y, maxW, size, font, minSize) {
     let px = size;
@@ -9978,16 +9901,24 @@
   }
 
   // scale 2 draws the same card with twice the pixels each way. soloId picks the member for 'solo'.
-  async function renderLookCard(session, settings, rosterName, { scale = 1, soloId = '' } = {}) {
+  async function renderLookCard(session, settings, rosterName, { scale = 1, soloId = '', small = false } = {}) {
     await loadLookFonts(window);
     setTierCuts(settings.tierCuts);
     const layoutKey = settings.cardLayout;
     const all = session.order.map((id) => (session.members[id] ? { id, ...session.members[id] } : null)).filter(Boolean);
     const members = settings.includeMissing ? all : all.filter((m) => m.frameId);
-    const big = settings.photoSize === 'big';
+    const big = usesBigPhotos(layoutKey, settings.photoSize === 'big', cardShape(settings));
     let ranked = lookOrder(settings, members);
-    if (layoutKey === 'solo') ranked = [ranked.find(({ member }) => member.id === soloId) || ranked[0]].filter(Boolean);
-    const layout = solveLook(layoutKey, ranked.length, settings.cardAspect, big);
+    if (soloId || layoutKey === 'solo') ranked = [ranked.find(({ member }) => member.id === soloId) || ranked[0]].filter(Boolean);
+    const count = settings.cardArrange === 'one' ? 1 : settings.cardPictures;
+    const wantsGroup = settings.cardGroup && !soloId && hasGroupBand(layoutKey, big, cardShape(settings));
+    const places = ranked.map(({ member }) => member.id);
+    const pictures = await loadCardPictures(session, wantsGroup ? [...places, GROUP_PILE] : places, settings, small);
+    const groupPicture = wantsGroup && pictures.get(GROUP_PILE).length > 0;
+    const layout = solveLook(layoutKey, ranked.length, cardShape(settings), big, {
+      part: biggestPart(settings.cardArrange, count),
+      band: groupPicture ? { '1:1': 230, '9:16': 420 }[cardShape(settings)] || 300 : 0,
+    });
     const canvas = document.createElement('canvas');
     canvas.width = layout.width * scale;
     canvas.height = layout.height * scale;
@@ -9995,36 +9926,21 @@
     if (!ctx) throw new Error('Card Canvas 2D context unavailable.');
     ctx.scale(scale, scale);
     ctx.imageSmoothingQuality = 'high';
-
-    const images = new Map();
-    await Promise.all(ranked.map(async ({ member }) => {
-      if (!member.frameId) return;
-      try {
-        const rec = await SessionStore.getFrame(member.frameId);
-        if (rec && rec.blob instanceof Blob) images.set(member.id, await loadImageFromBlob(rec.blob));
-      } catch (_) {
-        // Leave missing -> placeholder
-      }
-    }));
+    canvas.spots = [];
 
     const stats = computeSessionRatings(all);
     let hue = null;
     if (settings.lookColors === 'photo') {
-      const best = rankMembers(members, true).find(({ member }) => images.has(member.id));
+      const best = rankMembers(members, true).map(({ member }) => (pictures.get(member.id) || [])[0]).find(Boolean);
       if (best) {
         const tiny = document.createElement('canvas');
         tiny.width = 40;
         tiny.height = 40;
         const tctx = tiny.getContext('2d', { willReadFrequently: true });
         if (tctx) {
-          const im = images.get(best.member.id);
-          const iw = im.naturalWidth || im.width;
-          const ih = im.naturalHeight || im.height;
-          if (iw > 0 && ih > 0) {
-            const sr = sourceRect(iw, ih, 1, best.member.crop);
-            tctx.drawImage(im, sr.sx, sr.sy, sr.sw, sr.sh, 0, 0, 40, 40);
-            hue = dominantHue(tctx.getImageData(0, 0, 40, 40).data);
-          }
+          const sr = sourceRect(best.image.width, best.image.height, 1, best.crop);
+          tctx.drawImage(best.image, sr.sx, sr.sy, sr.sw, sr.sh, 0, 0, 40, 40);
+          hue = dominantHue(tctx.getImageData(0, 0, 40, 40).data);
         }
       }
     }
@@ -10032,13 +9948,14 @@
     ctx.fillStyle = pal.bg;
     ctx.fillRect(0, 0, layout.width, layout.height);
     ctx.textBaseline = 'alphabetic';
+    if (groupPicture) drawPictures(ctx, pictures.get(GROUP_PILE), layout.groupBox, settings, GROUP_PILE, canvas.spots);
 
     const meta = session.meta || {};
     const group = rosterName || session.groupId || '';
     const title = meta.song || group || 'Outfit ratings';
     const handle = settings.handle ? `@${settings.handle.replace(/^@/, '')}` : '';
     const card = {
-      ctx, layout, ranked, pal, images, stats, settings, title,
+      ctx, layout, ranked, pal, stats, settings, title,
       group: meta.song ? group : '',
       show: meta.show || '',
       date: longDate(meta.date),
@@ -10050,24 +9967,19 @@
       noteOf: (m) => (settings.showNotesOnCard ? m.note || (Array.isArray(m.tags) ? m.tags.join(', ') : '') : ''),
       // The whole picture, never cropped
       frame: (m, box) => {
-        const im = images.get(m.id);
-        if (!im) {
+        const list = pictures.get(m.id) || [];
+        if (list.length !== 1) {
           card.photo(m, box);
           return;
         }
-        const iw = im.naturalWidth || im.width;
-        const ih = im.naturalHeight || im.height;
-        if (!(iw > 0 && ih > 0) || !(box.w > 0 && box.h > 0)) return;
-        const k = Math.min(box.w / iw, box.h / ih);
-        ctx.drawImage(im, box.x + (box.w - iw * k) / 2, box.y + (box.h - ih * k) / 2, iw * k, ih * k);
+        const { image } = list[0];
+        const k = Math.min(box.w / image.width, box.h / image.height);
+        const w = image.width * k;
+        const h = image.height * k;
+        drawPictures(ctx, [{ ...list[0], crop: null }], { x: box.x + (box.w - w) / 2, y: box.y + (box.h - h) / 2, w, h }, settings, m.id, canvas.spots);
       },
       photo: (m, box) => {
-        const im = images.get(m.id);
-        if (im) {
-          const sr = sourceRect(im.naturalWidth || im.width, im.naturalHeight || im.height, box.w / box.h, m.crop);
-          ctx.drawImage(im, sr.sx, sr.sy, sr.sw, sr.sh, box.x, box.y, box.w, box.h);
-          return;
-        }
+        if (drawPictures(ctx, pictures.get(m.id), box, settings, m.id, canvas.spots)) return;
         ctx.fillStyle = pal.empty;
         ctx.fillRect(box.x, box.y, box.w, box.h);
         if (box.w < 70) return;
@@ -10564,7 +10476,7 @@
 
   function drawMusicShowBig(card) {
     const { ctx, layout, ranked, pal } = card;
-    const { width, height, top, caption, heroCaption, tiles } = layout;
+    const { width, top, caption, heroCaption, tiles } = layout;
     ctx.fillStyle = pal.ink;
     ctx.font = plainFont(26);
     ctx.textAlign = 'right';
@@ -10582,10 +10494,10 @@
       card.photo(member, t);
       const score = card.scoreOf(member);
       if (i === 0) {
-        const y = height - heroCaption;
+        const y = t.y + t.h;
         ctx.fillStyle = pal.accent;
         ctx.fillRect(t.x, y, t.w, 10);
-        const base = height - 30;
+        const base = y + heroCaption - 30;
         let scoreW = 0;
         if (score) {
           ctx.font = boldFont(122);
@@ -10796,7 +10708,7 @@
     return canvas;
   }
 
-  async function renderTierListCard(session, settings, rosterName) {
+  async function renderTierListCard(session, settings, rosterName, { scale = 1, small = false } = {}) {
     if (document.fonts && document.fonts.ready) {
       await document.fonts.ready;
     }
@@ -10846,10 +10758,12 @@
     const height = margin + headerH + rowsTotalH + 14 + footerH;
 
     const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
+    canvas.width = width * scale;
+    canvas.height = height * scale;
+    canvas.spots = [];
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Tier List Canvas 2D context unavailable.');
+    ctx.scale(scale, scale);
 
     const bgGrad = ctx.createLinearGradient(0, 0, width, height);
     theme.bg.forEach((color, i) => bgGrad.addColorStop(i / 2, color));
@@ -10961,21 +10875,7 @@
       ctx.textAlign = 'left';
     }
 
-    // Load images
-    const imageMap = new Map();
-    await Promise.all(
-      visibleMembers.map(async (m) => {
-        if (!m.frameId) return;
-        try {
-          const rec = await SessionStore.getFrame(m.frameId);
-          if (rec && rec.blob instanceof Blob) {
-            imageMap.set(m.id, await loadImageFromBlob(rec.blob));
-          }
-        } catch (_) {
-          // Leave missing -> placeholder
-        }
-      })
-    );
+    const pictures = await loadCardPictures(session, visibleMembers.map((m) => m.id), settings, small);
 
     // Draw tier rows
     let curY = margin + headerH;
@@ -11021,11 +10921,7 @@
           ctx.save();
           roundRectPath(ctx, tx, ty, tileW, tileH, 12);
           ctx.clip();
-          const img = imageMap.get(m.id);
-          if (img) {
-            const sr = sourceRect(img.naturalWidth || img.width, img.naturalHeight || img.height, tileW / tileH, m.crop);
-            ctx.drawImage(img, sr.sx, sr.sy, sr.sw, sr.sh, tx, ty, tileW, tileH);
-          } else {
+          if (!drawPictures(ctx, pictures.get(m.id), { x: tx, y: ty, w: tileW, h: tileH }, settings, m.id, canvas.spots)) {
             ctx.fillStyle = theme.empty;
             ctx.fillRect(tx, ty, tileW, tileH);
             ctx.fillStyle = '#52525b';
@@ -11119,8 +11015,1126 @@
   }
 
   // =========================================================================
-  // App only: card layouts, order and saving
+  // App only: Sort. One big picture, and a key for each member.
   // =========================================================================
+
+  // What a member key applies to: the grid selection, the burst, or one shot
+  function sortScope(flip) {
+    if (view.grid) return allPictures().filter((p) => view.picked.has(p.id)).map((p) => p.id);
+    const list = allPictures();
+    const now = list.find((p) => p.id === view.at);
+    if (!now || view.done) return [];
+    if (view.burst === Boolean(flip)) return [now.id];
+    return list.filter((p) => p.burst === now.burst && p.to === now.to).map((p) => p.id);
+  }
+
+  function picturesToDrag(id) {
+    if (view.grid) return view.picked.has(id) ? sortScope() : [id];
+    const list = allPictures();
+    const from = list.find((p) => p.id === id);
+    return view.burst ? list.filter((p) => p.burst === from.burst && p.to === from.to).map((p) => p.id) : [id];
+  }
+
+  // Goes to the next picture that needs sorting, on a sharp shot of its burst
+  function landAfter(ids) {
+    const list = allPictures();
+    const left = list.filter((p) => !p.to);
+    if (!left.length) {
+      view.done = true;
+      view.grid = false;
+      if (view.startedAt && !view.seconds) view.seconds = Math.round((Date.now() - view.startedAt) / 1000);
+      return;
+    }
+    const last = Math.max(-1, ...ids.map((id) => list.findIndex((p) => p.id === id)));
+    const next = list.slice(last + 1).find((p) => !p.to) || left[0];
+    view.at = ((view.burst && left.find((p) => p.burst === next.burst && !blurry.has(p.id))) || next).id;
+  }
+
+  function putPictures(to, ids, label) {
+    if (!ids.length) {
+      showDrawerToast(view.grid ? 'Select some pictures first' : 'Nothing to sort here', 'info');
+      return;
+    }
+    if (!view.startedAt) view.startedAt = Date.now();
+    view.presses++;
+    const name = to ? placeName(to) : 'unsorted';
+    const what = label || `${plural(ids.length, 'picture')} to ${name}`;
+    edit(what, (s) => placePictures(s, ids, to, pictureContext));
+    view.zoom = false;
+    if (view.grid) {
+      view.picked.clear();
+      if (!allPictures().some((p) => !p.to)) landAfter([]);
+    } else if (to) landAfter(ids);
+    else view.done = false;
+    renderActiveTab();
+    showDrawerToast(`${label || `${name}, ${plural(ids.length, 'picture')}`}`, 'info');
+    const button = screenEl.querySelector(`[data-place="${to}"]`);
+    if (button) button.classList.add('hit');
+  }
+
+  function sortTo(to, flip) {
+    if (!view.done || view.grid) putPictures(to, sortScope(flip));
+  }
+
+  function skipBlurry() {
+    const ids = allPictures().filter((p) => !p.to && blurry.has(p.id)).map((p) => p.id);
+    if (!ids.length) return;
+    const was = view.at;
+    putPictures(SKIP_PILE, ids, `Skipped ${plural(ids.length, 'blurry picture')}. They are kept`);
+    if (!view.done && !ids.includes(was) && allPictures().some((p) => p.id === was && !p.to)) {
+      view.at = was;
+      renderActiveTab();
+    }
+  }
+
+  function stepShot(by) {
+    const list = allPictures();
+    const at = Math.max(0, list.findIndex((p) => p.id === view.at));
+    view.done = false;
+    view.at = list[clamp(at + by, 0, list.length - 1)].id;
+    renderActiveTab();
+  }
+
+  function stepBurst(by) {
+    const list = allPictures();
+    const now = list.find((p) => p.id === view.at) || list[0];
+    const burst = clamp(now.burst + by, 0, list[list.length - 1].burst);
+    const shots = list.filter((p) => p.burst === burst);
+    view.done = false;
+    view.at = (shots.find((p) => !blurry.has(p.id)) || shots[0]).id;
+    renderActiveTab();
+  }
+
+  function star(id, main) {
+    const on = session.stars.includes(id);
+    const place = allPictures().find((p) => p.id === id).to;
+    edit(main ? 'main picture' : 'picture on the card', (s) => starPicture(s, id, main, pictureContext));
+    if (!place || place === SKIP_PILE) showDrawerToast(on ? 'Not on the card' : 'On the card once it is sorted', 'info');
+    renderActiveTab();
+  }
+
+  function showGrid(on) {
+    view.grid = on;
+    view.picked.clear();
+    view.zoom = false;
+    if (!on) view.done = !allPictures().some((p) => !p.to);
+    renderActiveTab();
+  }
+
+  const GRID_FILTERS = () => [['all', 'All'], ['', 'Unsorted'], ...memberIds().map((id) => [id, placeName(id)]), [GROUP_PILE, 'Group'], [SKIP_PILE, 'Skipped']];
+
+  function gridPictures() {
+    return allPictures().filter((p) => view.filter === 'all' || p.to === view.filter);
+  }
+
+  function pickAll() {
+    const ids = gridPictures().map((p) => p.id);
+    view.picked = new Set(view.picked.size === ids.length ? [] : ids);
+    renderActiveTab();
+  }
+
+  function pickInGrid(id, run) {
+    const ids = gridPictures().map((p) => p.id);
+    if (run && ids.includes(view.lastPicked)) {
+      const [a, z] = [ids.indexOf(id), ids.indexOf(view.lastPicked)].sort((x, y) => x - y);
+      for (const x of ids.slice(a, z + 1)) view.picked.add(x);
+    } else if (view.picked.has(id)) view.picked.delete(id);
+    else view.picked.add(id);
+    view.lastPicked = id;
+    renderActiveTab();
+  }
+
+  function sortMenu(e, id) {
+    if (id && view.grid && !view.picked.has(id)) {
+      view.picked = new Set([id]);
+      renderActiveTab();
+    } else if (id && !view.grid) {
+      view.at = id;
+      view.done = false;
+      renderActiveTab();
+    }
+    const ids = sortScope();
+    if (!ids.length) return;
+    openMenu(e, plural(ids.length, 'picture'), [
+      ...memberIds().map((m, i) => [placeName(m), () => sortTo(m), MEMBER_KEYS[i], placeColor(m)]),
+      ['Group', () => sortTo(GROUP_PILE), '0', placeColor(GROUP_PILE)],
+      ['Skip', () => sortTo(SKIP_PILE), 'X', placeColor(SKIP_PILE)],
+      ['Back to unsorted', () => sortTo(''), '⌫'],
+      !view.grid && ['On the card', () => star(view.at), 'Space'],
+      ['Save as files', () => savePictureFiles(ids)],
+      !view.grid && ['Open the video here', () => window.open(`${watchUrl(session.videoId)}&t=${Math.floor(pictureTime(view.at) || 0)}s`, '_blank', 'noopener')],
+      ...videoOutfits.filter((x) => x !== session.videoId).map((x) => [`Move to ${outfitTabLabel(x)}`, () => moveToOutfit(ids, x)]),
+    ]);
+  }
+
+  // Puts pictures in another outfit of the same video, unsorted
+  async function moveToOutfit(ids, targetId) {
+    const from = session;
+    try {
+      const target = await SessionStore.getSession(targetId);
+      if (!target) throw new Error('that outfit no longer exists.');
+      const held = new Set(sessionFrameIds(target));
+      target.staging.push(...ids.filter((id) => !held.has(id)).map((id) => ({ frameId: id, time: pictureTime(id) || 0 })));
+      const res = await SessionStore.saveSessionWithRevision(target, target.revision, false);
+      if (res.conflict) throw new Error('that outfit was just changed in another window. Try again.');
+      if (session !== from) return;
+      const moved = new Set(ids);
+      edit(`moving ${plural(ids.length, 'picture')} to another outfit`, (s) => {
+        placePictures(s, ids, '', pictureContext);
+        s.staging = s.staging.filter((x) => !moved.has(x.frameId));
+        s.stars = s.stars.filter((id) => !moved.has(id));
+      });
+      view.picked.clear();
+      landAfter([]);
+      renderActiveTab();
+      logStatus(`Moved ${plural(ids.length, 'picture')} to ${outfitTabLabel(targetId)}.`, 'ok');
+    } catch (err) {
+      logStatus(`Could not move them: ${err.message}`, 'err');
+    }
+  }
+
+  function savePictureFiles(ids) {
+    const wanted = new Set(ids);
+    savePictures(() => loadCaptureRows((f) => wanted.has(f.id)), ['fit-rater', session.meta.song || videoOf(session.videoId), today()].join('-'))
+      .then((res) => logStatus(`Saved ${savedMessage(res)}.`, 'ok'))
+      .catch((err) => logStatus(`Save failed: ${err.message}`, 'err'));
+  }
+
+  // Pictures taken for this video that no stage uses, for example because staging was full
+  let looseFor = '';
+  let loosePictures = [];
+
+  function checkLoosePictures() {
+    const forStage = session.videoId;
+    if (looseFor === forStage) return;
+    looseFor = forStage;
+    loosePictures = [];
+    loadCaptureRows((f) => videoOf(f.videoId) === videoOf(forStage)).then((rows) => {
+      if (looseFor !== forStage) return;
+      loosePictures = rows.filter((r) => r.details.place === 'library').map((r) => r.details);
+      if (loosePictures.length && session && session.videoId === forStage && activeTab === 'sort') renderActiveTab();
+    }).catch(() => {});
+  }
+
+  function addLoosePictures() {
+    const add = loosePictures;
+    loosePictures = [];
+    const byName = new Map(memberIds().map((id) => [nameKey(session.members[id].name), id]));
+    edit(`adding ${plural(add.length, 'picture')}`, (s) => {
+      s.staging.push(...add.map((d) => ({ frameId: d.id, time: d.time })));
+      // The ones taken for a member go straight to them
+      for (const [name, id] of byName) {
+        const own = add.filter((d) => d.member && nameKey(d.member) === name).map((d) => d.id);
+        if (own.length) placePictures(s, own, id, { ...pictureContext, timeOf: (x) => (add.find((d) => d.id === x) || {}).time ?? pictureTime(x) });
+      }
+    });
+    view.done = !allPictures().some((p) => !p.to);
+    renderActiveTab();
+  }
+
+  function placeButton(to, k, label) {
+    const count = allPictures().filter((p) => p.to === to).length;
+    return h('button', {
+      className: `who ${isPile(to) ? 'small' : ''}`,
+      style: { '--c': placeColor(to) },
+      data: { place: to },
+      title: isPile(to) ? '' : `${label}. Press ${k}, or drag pictures here`,
+      on: { click: (e) => sortTo(to, e.shiftKey) },
+    }, key(k), h('b', { text: label }), h('span', { text: count || '' }));
+  }
+
+  function drawDock(list) {
+    const blurryLeft = list.filter((p) => !p.to && blurry.has(p.id)).length;
+    const people = memberIds();
+    return h('div', { className: `dock ${people.length > 7 ? 'many' : ''}`, 'data-scroll': 'dock' },
+      people.map((id, i) => placeButton(id, MEMBER_KEYS[i], placeName(id))),
+      h('button', { className: 'flat add', text: people.length ? '+ Member' : 'Add members', on: { click: () => goTo('stage') } }),
+      h('hr'),
+      placeButton(GROUP_PILE, '0', 'Group'),
+      placeButton(SKIP_PILE, 'X', 'Skip'),
+      h('hr'),
+      toggleRow('Whole bursts', view.burst, () => { view.burst = !view.burst; renderActiveTab(); }, { title: 'A key sorts every shot of the burst (B)' }),
+      blurryLeft > 0 && h('button', { className: 'flat', text: `Skip ${blurryLeft} blurry`, title: 'Skips the shots that are much softer than the best one of their burst. They are kept.', on: { click: skipBlurry } }),
+      loosePictures.length > 0 && h('button', { className: 'flat', text: `Add ${loosePictures.length} more`, title: 'Pictures you took of this video that are not in this stage', on: { click: addLoosePictures } })
+    );
+  }
+
+  function drawGrid(list) {
+    const count = (id) => (id === 'all' ? list.length : list.filter((p) => p.to === id).length);
+    const shown = gridPictures();
+    const size = h('input', { type: 'range', min: '150', max: '700', value: String(gridSize.value), 'aria-label': 'Picture size' });
+    const grid = h('div', { className: 'gridv', 'data-scroll': 'grid', style: { '--w': `${gridSize.value}px` } }, shown.map((p, i) => h('button', {
+      draggable: 'true',
+      'aria-pressed': String(view.picked.has(p.id)),
+      'aria-label': `Picture ${i + 1}${p.to ? `, ${placeName(p.to)}` : ''}`,
+      data: { picture: p.id },
+      style: { '--c': placeColor(p.to) },
+      on: {
+        click: (e) => pickInGrid(p.id, e.shiftKey),
+        dblclick: () => { view.at = p.id; view.grid = false; view.done = false; view.picked.clear(); renderActiveTab(); },
+        contextmenu: (e) => sortMenu(e, p.id),
+      },
+    },
+    h('img', { alt: '', loading: 'lazy', draggable: 'false', src: gridSize.value > 300 ? urlOf(p.id) : thumbOf(p.id) }),
+    p.to && view.filter === 'all' && h('i', { text: placeName(p.to) }),
+    session.stars.includes(p.id) && h('span', { className: 'st', text: '★' }))));
+    size.addEventListener('input', () => {
+      const sharper = gridSize.value > 300;
+      gridSize.value = Number(size.value);
+      grid.style.setProperty('--w', `${gridSize.value}px`);
+      if (sharper !== gridSize.value > 300) for (const b of grid.children) b.firstChild.src = gridSize.value > 300 ? urlOf(b.dataset.picture) : thumbOf(b.dataset.picture);
+    });
+    return h('div', { className: 'gbox' },
+      h('div', { className: 'row gbar' },
+        GRID_FILTERS().filter(([id]) => id === 'all' || id === '' || count(id)).map(([id, label]) =>
+          pressable(`${label} ${count(id)}`, view.filter === id, () => { view.filter = id; view.picked.clear(); renderActiveTab(); })),
+        h('span', { className: 'push', text: view.picked.size ? `${view.picked.size} selected` : '' }),
+        h('label', { className: 'row sub' }, 'Size ', size)),
+      shown.length ? grid : h('p', { className: 'fr-wait', text: 'No pictures here.' }));
+  }
+
+  function drawSorted(list) {
+    const piles = GRID_FILTERS().slice(2).map(([id, label]) => [id, label, list.filter((p) => p.to === id).length]).filter(([, , n]) => n);
+    return h('div', { className: 'shot' }, h('div', { className: 'finish' },
+      h('h1', { text: `All ${list.length} sorted` }),
+      view.seconds > 0 && view.presses > 3 && h('p', { className: 'sub', text: `${view.seconds < 90 ? plural(view.seconds, 'second') : `${Math.round(view.seconds / 60)} minutes`} and ${view.presses} presses` }),
+      h('div', { className: 'piles' }, piles.map(([id, label, n]) => h('button', {
+        style: { '--c': placeColor(id) },
+        on: { click: () => { showGrid(true); view.filter = id; renderActiveTab(); } },
+      }, `${label} ${n}`))),
+      h('button', { className: 'go', on: { click: () => goTo('rate') } }, 'Rate ', key('Enter'))));
+  }
+
+  function drawSort() {
+    checkLoosePictures();
+    const list = allPictures();
+    if (!list.length) {
+      screenEl.replaceChildren(h('section', { className: 'sort' },
+        h('div', { className: 'shot' }, h('div', { className: 'finish' },
+          h('h1', { text: 'No pictures yet' }),
+          h('p', { className: 'sub', text: 'Capture some in YouTube and press “Send to app” there. They show up here.' }),
+          loosePictures.length > 0 && h('button', { className: 'go', text: `Add ${plural(loosePictures.length, 'picture')} from this video`, on: { click: addLoosePictures } }))),
+        drawDock(list)));
+      return;
+    }
+    if (!list.some((p) => p.id === view.at)) view.at = (list.find((p) => !p.to && !blurry.has(p.id)) || list.find((p) => !p.to) || list[0]).id;
+    if (view.done && list.some((p) => !p.to)) {
+      // More came in after everything was sorted
+      view.done = false;
+      view.at = list.find((p) => !p.to).id;
+    }
+    const now = list.find((p) => p.id === view.at);
+    let middle;
+    if (view.grid) middle = drawGrid(list);
+    else if (view.done) middle = drawSorted(list);
+    else {
+      const burst = list.filter((p) => p.burst === now.burst);
+      middle = stageBox(now.id, {
+        extras: [
+          now.to && h('span', { className: 'label', text: placeName(now.to), style: { '--c': placeColor(now.to) } }),
+          session.stars.includes(now.id) && h('span', { className: 'starred', text: 'On the card' }),
+          h('span', { className: 'shots' },
+            `Shot ${burst.indexOf(now) + 1} of ${burst.length}${blurry.has(now.id) ? ', blurry' : ''}`,
+            h('span', { className: 'sub', text: `Picture ${list.indexOf(now) + 1} of ${list.length}, ${formatTime(now.time)}` })),
+        ],
+      });
+      middle.addEventListener('contextmenu', (e) => sortMenu(e));
+    }
+    const strip = filmStrip(list, {
+      current: view.done || view.grid ? '' : view.at,
+      scope: view.done || view.grid ? [...view.picked] : sortScope(),
+      badge: (p) => (session.stars.includes(p.id) ? '★' : ''),
+      faded: true,
+      draggable: true,
+      onPick: (id) => { view.at = id; view.done = false; view.grid = false; view.zoom = false; renderActiveTab(); },
+    });
+    strip.addEventListener('contextmenu', (e) => {
+      const b = e.target.closest('[data-picture]');
+      if (b) sortMenu(e, b.dataset.picture);
+    });
+    screenEl.replaceChildren(h('section', { className: 'sort' }, middle, drawDock(list), strip));
+
+    // Have the next pictures decoded before they are asked for
+    const ahead = list.slice(list.indexOf(now) + 1);
+    const bursts = ahead.filter((p, i) => !p.to && !blurry.has(p.id) && (i === 0 || ahead[i - 1].burst !== p.burst || ahead[i - 1].to));
+    for (const p of [ahead[0], ...bursts.slice(0, 3)]) if (p) bigPicture(p.id);
+  }
+
+  function sortKeys() {
+    const people = memberIds().length;
+    const range = people > 1 ? `1 to ${Math.min(9, people)}` : '1';
+    const undo = ['Z', 'Undo', () => timeTravel(true)];
+    if (view.grid) return [[range, 'Sort selection'], ['Ctrl + A', 'Select all', pickAll], ['Shift + click', 'Select a run'], ['Double click', 'Open'], ['X', 'Skip', () => sortTo(SKIP_PILE)], undo, ['G', 'Back to one', () => showGrid(false)]];
+    if (view.done) return [['Enter', 'Rate', () => goTo('rate')], undo, ['G', 'Grid', () => showGrid(true)]];
+    return [
+      [range, view.burst ? 'Sort burst' : 'Sort shot'],
+      ['Shift', view.burst ? 'One shot only' : 'Whole burst'],
+      ['← →', 'Shots'], ['↑ ↓', 'Bursts'],
+      ['Space', 'On the card', () => star(view.at)],
+      ['X', 'Skip', () => sortTo(SKIP_PILE)], undo,
+      ['G', 'Grid', () => showGrid(true)], ['F', 'Full screen', () => setFullScreen(true)],
+    ];
+  }
+
+  // Returns what a key does on this screen, or nothing
+  function sortKey(event, code) {
+    if (!allPictures().length) return null;
+    const letter = (/^Key([A-Z])$/.exec(code) || [])[1];
+    const digit = digitOf(code);
+    const member = memberIds()[MEMBER_KEYS.indexOf(digit === null ? letter : String(digit))];
+    if (digit === 0) return () => sortTo(GROUP_PILE, event.shiftKey);
+    if (member) return () => sortTo(member, event.shiftKey);
+    const arrows = view.grid ? {} : { ArrowLeft: () => stepShot(-1), ArrowRight: () => stepShot(1), ArrowUp: () => stepBurst(-1), ArrowDown: () => stepBurst(1), Space: () => !view.done && star(view.at) };
+    return arrows[code] || {
+      KeyX: () => sortTo(SKIP_PILE, event.shiftKey),
+      Backspace: () => sortTo('', event.shiftKey),
+      KeyG: () => showGrid(!view.grid),
+      KeyB: () => { view.burst = !view.burst; renderActiveTab(); },
+      KeyF: () => setFullScreen(!view.full),
+      Enter: () => { if (view.done) goTo('rate'); },
+      NumpadEnter: () => { if (view.done) goTo('rate'); },
+    }[code];
+  }
+
+  // =========================================================================
+  // App only: Rate. Every picture of one member, with score, tags and note beside it.
+  // =========================================================================
+
+  // Members with a picture or a score, in the stage's order
+  function ratePeople() {
+    if (!session) return [];
+    return memberIds().filter((id) => session.members[id].frameId || normalizeScore(session.members[id].score) !== null);
+  }
+
+  const ownPictures = (id) => allPictures().filter((p) => p.to === id);
+
+  function showPerson(id) {
+    view.who = id;
+    view.shot = session.members[id].frameId;
+    view.zoom = false;
+    view.addingTag = false;
+    typedAt = 0;
+    renderActiveTab();
+  }
+
+  function stepPerson(by) {
+    const people = ratePeople();
+    const at = people.indexOf(view.who) + by;
+    if (at >= people.length) goTo('card');
+    else showPerson(people[Math.max(0, at)]);
+  }
+
+  function stepOwnPicture(by) {
+    const own = ownPictures(view.who);
+    if (!own.length) return;
+    const at = own.findIndex((p) => p.id === view.shot);
+    view.shot = own[(at + by + own.length) % own.length].id;
+    renderActiveTab();
+  }
+
+  // --- Score, tags and note ---
+  let typedAt = 0;
+
+  function setScore(value, once) {
+    const m = session.members[view.who];
+    const next = normalizeScore(value);
+    if (next === normalizeScore(m.score)) return;
+    edit(`score for ${m.name}`, () => { m.score = next; }, once);
+    renderActiveTab();
+  }
+
+  function typeDigit(digit) {
+    const now = Date.now();
+    const score = normalizeScore(session.members[view.who].score);
+    const next = typedScore(score, digit, now - typedAt < 700);
+    const finished = now - typedAt < 700 && next !== digit;
+    typedAt = finished ? 0 : now;
+    setScore(next);
+  }
+
+  function nudgeScore(by) {
+    const score = normalizeScore(session.members[view.who].score);
+    setScore(clamp((score === null ? 7 - by : score) + by, 1, 10));
+  }
+
+  function toggleTag(tag) {
+    const m = session.members[view.who];
+    const tags = m.tags || [];
+    edit(`tag for ${m.name}`, () => { m.tags = tags.includes(tag) ? tags.filter((t) => t !== tag) : [...tags, tag]; });
+    renderActiveTab();
+  }
+
+  function toggleFavorite() {
+    const m = session.members[view.who];
+    edit(`favorite ${m.name}`, () => { m.favorite = !m.favorite; });
+    renderActiveTab();
+  }
+
+  function rateTags() {
+    const preset = settings.tags || DEFAULT_TAGS;
+    const own = (session.members[view.who].tags || []).filter((t) => !preset.includes(t));
+    return [...preset, ...own];
+  }
+
+  function setRateLook(look) {
+    view.look = view.look === look ? 'one' : look;
+    view.zoom = false;
+    renderActiveTab();
+  }
+
+  function scoreScale(m) {
+    const percent = (v) => `${((v - 1) / 9) * 100}%`;
+    const score = normalizeScore(m.score);
+    const scale = h('div', {
+      className: 'scale', role: 'slider', tabindex: '0', 'data-focus': 'scale',
+      'aria-label': `Score for ${m.name}`, 'aria-valuemin': '1', 'aria-valuemax': '10', 'aria-valuenow': score === null ? '1' : String(score),
+      'aria-valuetext': score === null ? 'Not rated' : String(score),
+      style: { '--v': score === null ? '0%' : percent(score) },
+    }, h('u'),
+    ratePeople().filter((id) => id !== view.who && normalizeScore(session.members[id].score) !== null).map((id) =>
+      h('em', { title: `${placeName(id)} ${scoreText(session.members[id])}`, style: { left: percent(session.members[id].score), '--c': placeColor(id) } })),
+    score !== null && h('s'),
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((v) => h('small', { text: v, style: { left: percent(v) } })));
+    scale.addEventListener('pointerdown', (e) => {
+      if (e.button) return;
+      const once = `scale:${Date.now()}`;
+      const box = scale.getBoundingClientRect();
+      const slide = (x) => setScore(Math.round((1 + ((x - box.left) / box.width) * 9) * 2) / 2 || 1, once);
+      const move = (x) => slide(clamp(x.clientX, box.left, box.right));
+      // The scale is redrawn while you drag, so listen on the window
+      const stop = () => {
+        window.removeEventListener('pointermove', move);
+        window.removeEventListener('pointerup', stop);
+        window.removeEventListener('pointercancel', stop);
+      };
+      window.addEventListener('pointermove', move);
+      window.addEventListener('pointerup', stop);
+      window.addEventListener('pointercancel', stop);
+      e.preventDefault();
+      move(e);
+    });
+    return scale;
+  }
+
+  function rateRail(m) {
+    const people = ratePeople();
+    const list = allPictures();
+    const score = normalizeScore(m.score);
+    const board = h('div', { className: 'board' }, people.map((id) => {
+      const x = session.members[id];
+      return h('button', { 'aria-current': id === view.who ? 'true' : null, on: { click: () => showPerson(id) } },
+        x.frameId ? h('img', { alt: '', src: thumbOf(x.frameId), style: cropStyle(pictureCrop(session, x.frameId, list), 52 / 34) }) : h('span', { className: 'noimg' }),
+        h('span', {}, h('b', { text: x.name }), ' ', h('span', { className: 'sub', text: `${list.filter((p) => p.to === id).length}${x.favorite ? ' ♥' : ''}` })),
+        h('span', { className: 's', text: scoreText(x), style: { color: placeColor(id) } }));
+    }));
+    const note = h('input', { type: 'text', className: 'note', 'data-focus': 'note', placeholder: 'Outfit note', 'aria-label': `Outfit note for ${m.name}` });
+    note.value = m.note || '';
+    note.addEventListener('input', () => {
+      edit(`note for ${m.name}`, () => { m.note = note.value; }, `note:${view.who}`);
+    });
+    const tags = rateTags().map((t, i) => pressable([t, RATE_TAG_KEYS[i] && key(RATE_TAG_KEYS[i])], (m.tags || []).includes(t), () => toggleTag(t)));
+    let addTag = h('button', { className: 'flat', text: '+ Tag', on: { click: () => { view.addingTag = true; renderActiveTab(); screenEl.querySelector('[data-focus="tag"]').focus(); } } });
+    if (view.addingTag) {
+      addTag = h('input', { type: 'text', 'data-focus': 'tag', maxlength: MAX_TAG_LENGTH, placeholder: 'New tag, then Enter', 'aria-label': 'New tag' });
+      addTag.addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' && e.key !== 'Escape') return;
+        e.preventDefault();
+        e.stopPropagation();
+        const typed = addTag.value.trim();
+        view.addingTag = false;
+        const known = rateTags().find((t) => t.toLowerCase() === typed.toLowerCase()) || typed;
+        if (e.key === 'Enter' && typed && !(m.tags || []).includes(known)) toggleTag(known);
+        else renderActiveTab();
+      });
+    }
+    const last = people[people.length - 1] === view.who;
+    return h('aside', { className: 'rail', 'data-scroll': 'rail' },
+      board,
+      h('div', {},
+        h('div', { className: 'now' },
+          h('h1', { text: m.name }),
+          h('button', { className: `heart ${m.favorite ? 'on' : ''}`, text: m.favorite ? '♥' : '♡', title: 'Favorite, wins ties (L)', 'aria-label': 'Favorite', 'aria-pressed': String(Boolean(m.favorite)), on: { click: toggleFavorite } }),
+          h('span', { className: 's' }, score === null ? h('span', { className: 'sub', text: 'Not rated' }) : [h('small', { text: scoreToTier(score) }), scoreText(m)])),
+        scoreScale(m)),
+      h('div', { className: 'tags' }, tags, addTag),
+      note,
+      h('div', { className: 'seg', role: 'group', 'aria-label': 'Show' },
+        [['one', 'One'], ['two', 'Compare'], ['all', 'All']].map(([id, label]) => pressable(label, view.look === id, () => { view.look = id; view.zoom = false; renderActiveTab(); }))),
+      h('button', { className: 'go', on: { click: () => stepPerson(1) } }, last ? 'Make the card ' : 'Next member ', key('Enter')));
+  }
+
+  function drawRate() {
+    const people = ratePeople();
+    if (!people.length) {
+      goTo('sort');
+      return;
+    }
+    if (!people.includes(view.who)) {
+      view.who = people.find((id) => normalizeScore(session.members[id].score) === null) || people[0];
+      view.shot = '';
+    }
+    const m = session.members[view.who];
+    const own = ownPictures(view.who);
+    if (!own.some((p) => p.id === view.shot)) view.shot = m.frameId || (own[0] || {}).id || '';
+    const chosen = own.filter((p) => session.stars.includes(p.id));
+    const order = [m.frameId, ...session.stars.filter((id) => chosen.some((p) => p.id === id) && id !== m.frameId)];
+
+    const shotOf = (id) => {
+      const at = order.indexOf(id);
+      const on = session.stars.includes(id);
+      const single = view.look === 'one';
+      const label = at === 0 ? 'Main picture ' : on ? `On the card, ${at + 1} ` : 'Put on card ';
+      const acts = h('div', { className: 'acts' },
+        h('button', { className: at === 0 || on ? 'on' : '', on: { click: (e) => { e.stopPropagation(); star(id); } } }, label, single && key('Space')),
+        at !== 0 && view.look !== 'all' && h('button', { on: { click: () => star(id, true) } }, 'Make main ', single && key('M')));
+      if (single) return stageBox(id, { extras: [acts, blurry.has(id) && h('span', { className: 'shots', text: 'Blurry' })] });
+      if (view.look === 'two') {
+        return h('div', { className: 'shot' }, h('img', { alt: `Picture of ${m.name}`, src: urlOf(id), style: cropStyle(pictureCrop(session, id, own), 0.9) }), acts);
+      }
+      return h('div', { className: 'shot', on: { click: () => { view.shot = id; view.look = 'one'; renderActiveTab(); } } }, h('img', { alt: `Picture of ${m.name}`, src: urlOf(id) }), acts);
+    };
+    let shown = own.length ? [view.shot] : [];
+    if (view.look === 'all') shown = own.map((p) => p.id);
+    if (view.look === 'two' && own.length > 1) {
+      const next = own[(own.findIndex((p) => p.id === view.shot) + 1) % own.length].id;
+      shown = view.shot === m.frameId ? [view.shot, next] : [m.frameId, view.shot];
+    }
+    const columns = view.look === 'all' ? (own.length > 6 ? 3 : own.length > 1 ? 2 : 1) : Math.max(1, shown.length);
+    screenEl.replaceChildren(h('section', { className: 'rate', style: { '--c': placeColor(view.who) } },
+      h('div', { className: `views ${view.look}`, 'data-scroll': `views-${view.who}`, style: { '--k': columns } },
+        shown.length ? shown.map(shotOf) : h('div', { className: 'shot' }, h('p', { className: 'fr-wait', text: `${m.name} has no pictures. You can still give a score.` }))),
+      rateRail(m),
+      filmStrip(own, {
+        current: view.shot,
+        badge: (p) => (p.id === m.frameId ? 'Main' : session.stars.includes(p.id) ? String(order.indexOf(p.id) + 1) : ''),
+        onPick: (id) => { view.shot = id; if (view.look === 'all') view.look = 'one'; renderActiveTab(); },
+      })));
+    const at = own.findIndex((p) => p.id === view.shot);
+    for (const p of [own[at + 1], own[at - 1]]) if (p) bigPicture(p.id);
+    const nextPerson = session.members[people[people.indexOf(view.who) + 1]];
+    if (nextPerson && nextPerson.frameId) bigPicture(nextPerson.frameId);
+  }
+
+  function rateKeys() {
+    return [
+      ['1 to 0', 'Score'], ['8 then 5', 'Makes 8.5'], ['↑ ↓', 'Half point'], ['← →', 'Pictures'],
+      ['Space', 'On the card', () => star(view.shot)], ['M', 'Make main', () => star(view.shot, true)],
+      ['C', 'Compare', () => setRateLook('two')], ['V', 'See all', () => setRateLook('all')],
+      ['N', 'Note', focusNote], ['Z', 'Undo', () => timeTravel(true)], ['Enter', 'Next', () => stepPerson(1)],
+    ];
+  }
+
+  function focusNote() {
+    const note = screenEl.querySelector('[data-focus="note"]');
+    if (note) note.focus();
+  }
+
+  function rateKey(event, code) {
+    const digit = digitOf(code);
+    if (digit !== null) return () => typeDigit(digit);
+    const letter = (/^Key([A-Z])$/.exec(code) || [])[1];
+    const tag = letter && RATE_TAG_KEYS.includes(letter) && rateTags()[RATE_TAG_KEYS.indexOf(letter)];
+    if (tag) return () => toggleTag(tag);
+    const m = session.members[view.who];
+    const shot = (run) => () => { if (view.shot) run(); };
+    const half = () => setScore(toggleHalf(normalizeScore(m.score)));
+    return {
+      ArrowUp: () => nudgeScore(0.5), ArrowDown: () => nudgeScore(-0.5),
+      ArrowLeft: () => stepOwnPicture(-1), ArrowRight: () => stepOwnPicture(1),
+      Space: shot(() => star(view.shot)), KeyM: shot(() => star(view.shot, true)),
+      KeyC: () => setRateLook('two'), KeyV: () => setRateLook('all'), KeyL: toggleFavorite, KeyN: focusNote,
+      KeyF: () => setFullScreen(!view.full), Period: half, NumpadDecimal: half,
+      Backspace: () => setScore(null), Delete: () => setScore(null),
+      Enter: () => stepPerson(event.shiftKey ? -1 : 1), NumpadEnter: () => stepPerson(1),
+    }[code];
+  }
+
+  // =========================================================================
+  // App only: Card. The preview is the picture itself, so what you see is what gets saved.
+  // =========================================================================
+  const ARRANGE_ICONS = {
+    side: [[0, 0, 11.5, 46], [13.2, 0, 11.5, 46], [26.5, 0, 11.5, 46]],
+    main: [[0, 0, 24, 46], [26, 0, 12, 22], [26, 24, 12, 22]],
+    film: [[0, 0, 38, 31], [0, 33, 11.5, 13], [13.2, 33, 11.5, 13], [26.5, 33, 11.5, 13]],
+    one: [[0, 0, 38, 46]],
+  };
+
+  // Ready-made cards, drawn small beside the preview. Each is only a set of settings.
+  const CARD_VERSIONS = [
+    { name: 'Music show, 3 side by side', values: { cardLayout: 'musicshow', photoSize: 'big', cardArrange: 'side', cardPictures: 3 } },
+    { name: 'Photocards, main and small', values: { cardLayout: 'photocard', photoSize: 'big', cardArrange: 'main', cardPictures: 3 } },
+    { name: 'Lookbook, film strip', values: { cardLayout: 'lookbook', photoSize: 'big', cardArrange: 'film', cardPictures: 4 } },
+    { name: 'Photo wall, main and small', values: { cardLayout: 'wall', cardArrange: 'main', cardPictures: 3 } },
+    { name: 'Photocards, one each', values: { cardLayout: 'photocard', photoSize: 'big', cardArrange: 'one' } },
+    { name: 'Lookbook, 2 side by side', values: { cardLayout: 'lookbook', photoSize: 'big', cardArrange: 'side', cardPictures: 2 } },
+    { name: 'Classic grid', values: { cardLayout: 'grid', cardArrange: 'one' } },
+    { name: 'Tier list', values: { cardLayout: 'tierlist', cardArrange: 'one' } },
+  ];
+
+  function ownVersions() {
+    return settings.setups
+      .map((x) => ({ name: x.name, own: true, values: pickSetupValues(x.values, CARD_SETUP_KEYS) }))
+      .filter((x) => Object.keys(x.values).length > 0);
+  }
+
+  const versionInUse = (v) => Object.entries(v.values).every(([k, value]) => sameValue(settings[k], value));
+
+  function setCard(patch) {
+    patchSettings(patch);
+    renderActiveTab();
+  }
+
+  function useVersion(v) {
+    view.spot = null;
+    setCard(v.values);
+  }
+
+  function stepVersion(by) {
+    const all = [...CARD_VERSIONS, ...ownVersions()];
+    const at = all.findIndex(versionInUse);
+    useVersion(all[(at + by + all.length + (at < 0 && by < 0 ? 1 : 0)) % all.length]);
+  }
+
+  function setCardCount(n) {
+    view.spot = null;
+    if (n === 1) setCard({ cardArrange: 'one' });
+    else setCard({ cardPictures: n, ...(settings.cardArrange === 'one' ? { cardArrange: 'side' } : {}) });
+  }
+
+  // --- Drawing ---
+  const groupNameOf = (s) => (getRosterById(s.groupId) || {}).name || '';
+  const isEachCard = () => settings.cardEach || settings.cardLayout === 'solo';
+
+  // The members a card shows, in its order
+  function cardPeople() {
+    const members = memberIds().map((id) => ({ ...session.members[id], id })).filter((m) => settings.includeMissing || m.frameId);
+    return lookOrder(settings, members).map((x) => x.member.id);
+  }
+
+  function cardMember() {
+    const people = cardPeople();
+    return isEachCard() && people.length ? people[((view.page % people.length) + people.length) % people.length] : '';
+  }
+
+  // `soloId` draws a card about one member
+  function paintCard(values, { scale = 1, small = false, soloId = '' } = {}) {
+    let shown = session;
+    if (soloId) shown = { ...session, order: [soloId] };
+    const name = groupNameOf(session);
+    if (isLookLayout(values.cardLayout)) return renderLookCard(shown, values, name, { scale, small, soloId });
+    return (values.cardLayout === 'tierlist' ? renderTierListCard : renderCard)(shown, values, name, { scale, small });
+  }
+
+  // Small cards twice as sharp as the social networks show them, unless that would be huge
+  function savedScale() {
+    const people = isEachCard() ? 1 : cardPeople().length;
+    return settings.cardLayout === 'frames' && people > 8 ? 1.5 : settings.cardLayout === 'tierlist' ? 1 : 2;
+  }
+
+  const finishedCard = (soloId = cardMember()) => paintCard(settings, { scale: savedScale(), soloId });
+
+  function cardFileName(soloId = cardMember()) {
+    const parts = [groupNameOf(session) || 'kpop', session.meta.song, outfitLabel(session), session.meta.date, settings.cardLayout,
+      soloId && placeName(soloId), isLookLayout(settings.cardLayout) || settings.cardLayout === 'grid' ? cardShape(settings).replace(':', 'x') : ''];
+    return `${sanitizeFilename(parts.filter(Boolean).join('_'))}.png`;
+  }
+
+  let savingCard = false;
+  async function whileSaving(run) {
+    if (savingCard) return;
+    savingCard = true;
+    try {
+      await run();
+    } catch (err) {
+      logStatus(`That didn't work: ${err.message}`, 'err');
+    } finally {
+      savingCard = false;
+    }
+  }
+
+  function saveCard() {
+    return whileSaving(async () => {
+      const folder = await openDestination();
+      const name = cardFileName();
+      const blob = await canvasToBlob(await finishedCard(), 'image/png', 1);
+      logStatus(`Saved the card to ${await saveFile(folder, blob, name)}.`, 'ok');
+    });
+  }
+
+  function saveEveryCard() {
+    return whileSaving(async () => {
+      const folder = await openDestination();
+      const people = cardPeople();
+      let where = '';
+      for (const [i, id] of people.entries()) {
+        showDrawerToast(`Saving ${i + 1} of ${people.length}`, 'info');
+        where = await saveFile(folder, await canvasToBlob(await finishedCard(id), 'image/png', 1), cardFileName(id));
+      }
+      logStatus(`Saved ${plural(people.length, 'card')} to ${where}.`, 'ok');
+    });
+  }
+
+  function copyCard() {
+    return whileSaving(async () => {
+      const name = cardFileName();
+      // The browser wants the promise right away, while the key press still counts
+      const picture = finishedCard().then((canvas) => canvasToBlob(canvas, 'image/png', 1));
+      try {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': picture })]);
+        logStatus('Copied. Paste it anywhere.', 'ok');
+      } catch (err) {
+        downloadBlob(await picture, name);
+        logStatus(`The browser didn't allow copying, so the card was downloaded instead (${err.message}).`, 'warn');
+      }
+    });
+  }
+
+  function copyCardText() {
+    navigator.clipboard.writeText(buildTextSummary(session, groupNameOf(session), settings))
+      .then(() => logStatus('Copied the text.', 'ok'))
+      .catch((err) => logStatus(`Copy failed: ${err.message}`, 'err'));
+  }
+
+  // --- Preview: a canvas with a clickable frame over every picture ---
+  let cardTurn = 0;
+  let previewCanvas = null;
+
+  async function refreshPreview(wait) {
+    const turn = ++cardTurn;
+    const forStage = session.videoId;
+    // While dragging, draw at most once per frame
+    if (wait) await new Promise(requestAnimationFrame);
+    if (turn !== cardTurn || !session) return;
+    try {
+      const canvas = await paintCard(settings, { scale: 1, soloId: cardMember() });
+      const box = screenEl.querySelector('.prev');
+      if (turn !== cardTurn || !box || !session || session.videoId !== forStage) return;
+      previewCanvas = canvas;
+      canvas.setAttribute('role', 'img');
+      canvas.setAttribute('aria-label', 'The card');
+      const frame = h('div', { className: 'sheet', style: { '--w': canvas.width, '--h': canvas.height } }, canvas, canvas.spots.map(spotButton));
+      if (dragging && box.firstChild) box.querySelector('canvas').replaceWith(canvas);
+      else box.replaceChildren(frame);
+      const label = screenEl.querySelector('.size-note');
+      const scale = savedScale();
+      if (label) label.textContent = `${Math.round(canvas.width * scale)} × ${Math.round(canvas.height * scale)} pixels`;
+    } catch (err) {
+      logStatus(`The card could not be drawn: ${err.message}`, 'err');
+    }
+  }
+
+  const sameSpot = (a, b) => Boolean(a && b && a.place === b.place && a.i === b.i);
+
+  function spotButton(spot) {
+    const b = h('button', {
+      className: `spot ${sameSpot(view.spot, spot) ? 'sel' : ''}`,
+      'aria-label': `${placeName(spot.place)}, picture ${spot.i + 1}. Click to change it, drag to move it`,
+      style: { left: `${spot.x * 100}%`, top: `${spot.y * 100}%`, width: `${spot.w * 100}%`, height: `${spot.h * 100}%` },
+    });
+    const pick = () => {
+      view.spot = sameSpot(view.spot, spot) ? null : { place: spot.place, i: spot.i };
+      renderActiveTab();
+    };
+    b.addEventListener('click', (e) => { if (e.detail === 0) pick(); }); // From the keyboard. The mouse is handled below.
+    b.addEventListener('pointerdown', (e) => {
+      if (e.button) return;
+      e.preventDefault();
+      b.setPointerCapture(e.pointerId);
+      const start = { x: e.clientX, y: e.clientY };
+      const list = allPictures();
+      const crop = normalizeCrop(pictureCrop(session, spot.id, list));
+      const box = b.getBoundingClientRect();
+      const move = (ev) => {
+        const dx = ev.clientX - start.x;
+        const dy = ev.clientY - start.y;
+        if (!dragging && Math.hypot(dx, dy) < 4) return;
+        dragging = true;
+        // The picture follows the pointer exactly
+        const sr = sourceRect(16, 9, spot.shape, crop);
+        const cx = sr.sx / 16 + sr.sw / 32;
+        const cy = sr.sy / 9 + sr.sh / 18;
+        const fx = clamp(cx - (dx / box.width) * (sr.sw / 16), 0, 1);
+        const fy = clamp(cy - (dy / box.height) * (sr.sh / 9), 0, 1);
+        edit(`moving a picture of ${placeName(spot.place)}`, (s) => setPictureCrop(s, spot.id, { ...crop, fx, fy }), `move:${spot.id}:${start.x}:${start.y}`);
+        refreshPreview(true);
+      };
+      const stop = () => {
+        b.removeEventListener('pointermove', move);
+        b.removeEventListener('pointerup', stop);
+        b.removeEventListener('pointercancel', stop);
+        if (!dragging) pick();
+        else {
+          dragging = false;
+          renderActiveTab();
+        }
+      };
+      b.addEventListener('pointermove', move);
+      b.addEventListener('pointerup', stop);
+      b.addEventListener('pointercancel', stop);
+    });
+    b.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      zoomPicture(spot.id, e.deltaY < 0 ? 1.08 : 1 / 1.08);
+    }, { passive: false });
+    return b;
+  }
+
+  function zoomPicture(id, by) {
+    const crop = normalizeCrop(pictureCrop(session, id, allPictures()));
+    edit('zoom', (s) => setPictureCrop(s, id, { ...crop, zoom: Math.round(crop.zoom * by * 1000) / 1000 }), `zoom:${id}`);
+    refreshPreview(true);
+  }
+
+  // The pictures now on the card for one member or the group
+  function picturesOnCard(place) {
+    const count = place === GROUP_PILE || settings.cardArrange === 'one' ? 1 : settings.cardPictures;
+    return cardPictures(session, place, count, allPictures(), isBlurryPicture);
+  }
+
+  function useOnCard(id) {
+    const { place, i } = view.spot;
+    const shown = picturesOnCard(place);
+    if (shown[i] === id) return;
+    edit(`picture on ${placeName(place)}'s card`, (s) => swapCardPicture(s, place, shown, i, id, pictureContext));
+    renderActiveTab();
+  }
+
+  function tryPicture(by) {
+    const { place, i } = view.spot;
+    const shown = picturesOnCard(place);
+    const free = ownPictures(place).map((p) => p.id).filter((id) => id === shown[i] || !shown.includes(id));
+    useOnCard(free[(free.indexOf(shown[i]) + by + free.length) % free.length]);
+  }
+
+  function resetPicture() {
+    const { place, i } = view.spot;
+    edit('picture position', (s) => setPictureCrop(s, picturesOnCard(place)[i], null));
+    renderActiveTab();
+  }
+
+  function spotPanel() {
+    const { place, i } = view.spot;
+    const shown = picturesOnCard(place);
+    const own = ownPictures(place);
+    if (i >= shown.length) {
+      view.spot = null;
+      return null;
+    }
+    return h('div', {},
+      h('div', { className: 'row' },
+        h('h2', { text: `${placeName(place)}, picture ${i + 1}` }),
+        h('button', { className: 'push', text: 'Done', on: { click: () => { view.spot = null; renderActiveTab(); } } })),
+      h('div', { className: 'swap', 'data-scroll': `swap-${place}` }, own.map((p) => {
+        const at = shown.indexOf(p.id);
+        return h('button', {
+          className: `${at >= 0 ? 'on' : ''} ${at === i ? 'cur' : ''}`,
+          'aria-label': at >= 0 ? `Picture ${at + 1} on the card. Trade places` : 'Use this picture',
+          on: { click: () => useOnCard(p.id) },
+        }, h('img', { alt: '', src: thumbOf(p.id), style: cropStyle(pictureCrop(session, p.id, own), 4 / 3) }), at >= 0 && h('i', { text: at + 1 }));
+      })),
+      h('div', { className: 'row' },
+        h('button', { text: 'Zoom in', on: { click: () => zoomPicture(shown[i], 1.15) } }),
+        h('button', { text: 'Zoom out', on: { click: () => zoomPicture(shown[i], 1 / 1.15) } }),
+        h('button', { className: 'flat', text: 'Reset', title: 'Back to the middle, without zoom', on: { click: resetPicture } })));
+  }
+
+  // --- The versions, drawn from the thumbnails ---
+  const smallCards = new Map(); // version name to { key, canvas }
+
+  function versionButton(v) {
+    const slot = h('span', { className: 'mini' });
+    const old = smallCards.get(v.name);
+    const values = { ...settings, ...v.values };
+    const what = stableText([session.videoId, values, session.members, session.stars, session.crops, session.sorted.length, session.meta, session.order, cardMember()]);
+    if (old) slot.append(old.canvas);
+    if (!old || old.key !== what) miniQueue.push({ slot, v, values, what });
+    const inUse = versionInUse(v);
+    const button = pressable([slot, h('span', { text: v.name })], inUse, () => useVersion(v), { title: v.name });
+    if (!v.own) return button;
+    return h('div', { className: 'own' }, button, h('button', {
+      className: 'flat', text: '×', 'aria-label': `Delete the version ${v.name}`,
+      on: { click: (e) => armInlineConfirm(`version-${v.name}`, e.currentTarget, 'Delete?', () => setCard({ setups: settings.setups.filter((x) => x.name !== v.name) })) },
+    }));
+  }
+
+  let miniQueue = [];
+  let miniTurn = 0;
+
+  async function drawMinis() {
+    const turn = ++miniTurn;
+    const queue = miniQueue;
+    miniQueue = [];
+    // Let the big card go first
+    await new Promise((resolve) => trackTimeout(resolve, 60));
+    for (const { slot, v, values, what } of queue) {
+      if (turn !== miniTurn || !session || activeTab !== 'card') return;
+      try {
+        const wide = values.cardLayout === 'tierlist' ? 1440 : 1080;
+        const canvas = await paintCard(values, { scale: 300 / wide, small: true, soloId: values.cardEach || values.cardLayout === 'solo' ? cardMember() : '' });
+        if (turn !== miniTurn) return;
+        smallCards.set(v.name, { key: what, canvas });
+        slot.replaceChildren(canvas);
+      } catch (_) {
+        // The big preview reports what is wrong
+      }
+      await new Promise((resolve) => trackTimeout(resolve, 0));
+    }
+  }
+
+  function saveVersion(name) {
+    const values = pickSetupValues(settings, CARD_SETUP_KEYS);
+    const others = settings.setups.filter((x) => x.name.toLowerCase() !== name.toLowerCase());
+    if (others.length >= MAX_SETUPS) {
+      showDrawerToast(`Delete a saved version first. ${MAX_SETUPS} is the most.`, 'warn');
+      return;
+    }
+    setCard({ setups: [...others, { name, values }] });
+    showDrawerToast(`Saved the version “${name}”`, 'info');
+  }
+
+  const cardFolds = new Set(); // Open sections of the side panel
+
+  function fold(id, title, ...children) {
+    const box = h('details', { open: cardFolds.has(id) }, h('summary', { text: title }), h('div', { className: 'fold' }, children));
+    box.addEventListener('toggle', () => { if (box.open) cardFolds.add(id); else cardFolds.delete(id); });
+    return box;
+  }
+
+  function textField(settingKey, label, max, placeholder) {
+    const input = h('input', { type: 'text', maxlength: max, placeholder, 'data-focus': `card-${settingKey}` });
+    input.value = settings[settingKey] || '';
+    let timer = null;
+    input.addEventListener('input', () => {
+      patchSettings({ [settingKey]: settingKey === 'cardEraBadge' ? normalizeEraBadge(input.value) : input.value.slice(0, max) });
+      if (timer !== null) cancelTimer(timer);
+      timer = trackTimeout(() => { if (session && activeTab === 'card') refreshPreview(); }, 200);
+    });
+    return h('label', { className: 'field' }, label, input);
+  }
+
+  function drawCard(token) {
+    const layout = settings.cardLayout;
+    const isLook = isLookLayout(layout);
+    const hasSizes = LOOK_LAYOUTS.includes(layout);
+    const shape = cardShape(settings);
+    const each = isEachCard();
+    const people = cardPeople();
+    const count = settings.cardArrange === 'one' ? 1 : settings.cardPictures;
+    const hasGroup = allPictures().some((p) => p.to === GROUP_PILE);
+    const canGroup = hasGroup && !each && hasGroupBand(layout, settings.photoSize === 'big', shape);
+    const toggle = (name, label, props) => toggleRow(label, settings[name], () => setCard({ [name]: !settings[name] }), props);
+    const select = (name, label) => makeSelect(name, label, renderActiveTab);
+
+    const versions = h('div', { className: 'vers', 'data-scroll': 'versions', 'aria-label': 'Versions' },
+      [...CARD_VERSIONS, ...ownVersions()].map(versionButton),
+      h('input', {
+        type: 'text', maxlength: 40, placeholder: 'Save as…', 'aria-label': 'Name this version to save it', title: 'Type a name and press Enter to keep these card options',
+        on: { keydown: (e) => { if (e.key === 'Enter' && e.target.value.trim()) { e.preventDefault(); e.target.blur(); saveVersion(e.target.value.trim()); } } },
+      }));
+
+    const arrange = h('div', { className: 'arr' }, SETTING_OPTIONS.cardArrange.map(([id, label]) => {
+      const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      icon.setAttribute('viewBox', '0 0 38 46');
+      icon.setAttribute('aria-hidden', 'true');
+      for (const [x, y, w, hh] of ARRANGE_ICONS[id]) {
+        const r = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+        for (const [k, value] of Object.entries({ x, y, width: w, height: hh, rx: 2 })) r.setAttribute(k, value);
+        icon.append(r);
+      }
+      return pressable([icon, label], settings.cardArrange === id, () => { view.spot = null; setCard({ cardArrange: id, ...(id !== 'one' && settings.cardPictures < 2 ? { cardPictures: 3 } : {}) }); });
+    }));
+
+    const details = [
+      toggle('showScores', 'Scores'), toggle('showAverage', 'Average'), toggle('showMvp', 'Best member'), toggle('showNotesOnCard', 'Notes and tags'),
+      toggle('includeMissing', 'Members without pictures'), !isLook && toggle('showRankStrip', 'Top 3 line'), toggle('showVideoUrlOnCard', 'Video link'),
+      h('div', { className: 'seg', role: 'group', 'aria-label': 'Scores as' }, [['score', 'Numbers'], ['tier', 'Letters']].map(([id, label]) => pressable(label, settings.ratingMode === id, () => setCard({ ratingMode: id })))),
+      textField('cardFooter', 'Caption', 80, 'Best stage of the era'), textField('cardEraBadge', 'Badge', 24, 'Comeback, Encore, Tour'), textField('handle', 'Your handle', 40, '@name'),
+    ];
+    const colors = [
+      hasSizes && select('lookColors', 'Colors'),
+      !isLook && select('cardTheme', 'Color'),
+      !isLook && settings.cardTheme === 'custom' && h('div', { className: 'row' }, [['customThemeBg', 'Background'], ['customThemeAccent', 'Accent']].map(([k, label]) => {
+        const input = h('input', { type: 'color', value: settings[k], 'aria-label': label });
+        input.addEventListener('input', () => { patchSettings({ [k]: input.value }); refreshPreview(true); });
+        input.addEventListener('change', () => renderActiveTab());
+        return h('label', { className: 'row' }, input, label);
+      })),
+      layout === 'grid' && select('cardColumns', 'Columns'),
+      layout === 'grid' && h('label', { className: 'field' }, 'Frame', (() => {
+        const pick = h('select', { 'aria-label': 'Frame' }, [['none', 'None'], ['thin', 'Thin line'], ['double', 'Double line'], ['glow', 'Soft glow']].map(([v, t]) => new Option(t, v)));
+        pick.value = settings.cardAccentFrame;
+        pick.addEventListener('change', () => setCard({ cardAccentFrame: pick.value }));
+        return pick;
+      })()),
+      !isLook && settings.handle && toggle('cardWatermark', 'Faint handle across the card'),
+    ].filter(Boolean);
+
+    const side = h('aside', { className: 'opts', 'data-scroll': 'options' },
+      (view.spot && spotPanel()) || h('p', { className: 'sub', text: 'Click a picture on the card to change it. Drag it to move it, scroll to zoom.' }),
+      h('div', {}, h('h3', { text: 'Pictures of each member' }), arrange,
+        h('div', { className: 'seg', role: 'group', 'aria-label': 'How many' }, [1, 2, 3, 4, 5].map((n) => pressable(String(n), count === n, () => setCardCount(n))))),
+      h('div', {}, h('h3', { text: 'Look' }),
+        h('div', { className: 'seg wrap' }, CARD_LAYOUTS.filter(([id]) => id !== 'solo').map(([id, label]) => pressable(label, layout === id, () => { view.spot = null; setCard({ cardLayout: id }); }))),
+        hasSizes && shape !== '9:16' && h('div', { className: 'seg' }, SETTING_OPTIONS.photoSize.slice().reverse().map(([id, label]) => pressable(label, settings.photoSize === id, () => setCard({ photoSize: id }))))),
+      layout !== 'tierlist' && layout !== 'frames' && h('div', {}, h('h3', { text: 'Shape' }),
+        h('div', { className: 'seg' }, [['4:5', '4:5'], ['1:1', 'Square'], ['9:16', 'Story']].map(([id, label]) =>
+          pressable(label, shape === id, () => setCard(id === '9:16' ? { cardStory: true } : { cardStory: false, cardAspect: id }))))),
+      h('div', { className: 'toggles' },
+        toggle('cardGroup', 'Group picture on top', { disabled: !canGroup, title: canGroup ? '' : hasGroup ? 'Works with big photos, on one card for everyone' : 'Give a picture to Group (0) while sorting' }),
+        toggleRow('One card per member', each, () => { view.spot = null; setCard(layout === 'solo' ? { cardEach: false, cardLayout: 'wall' } : { cardEach: !each }); })),
+      each && people.length > 0 && h('div', { className: 'row' },
+        h('button', { text: '‹', 'aria-label': 'Previous member', on: { click: () => { view.page--; renderActiveTab(); } } }),
+        h('span', { text: placeName(cardMember()) }),
+        h('button', { text: '›', 'aria-label': 'Next member', on: { click: () => { view.page++; renderActiveTab(); } } }),
+        h('button', { className: 'push', text: `Save all ${people.length}`, on: { click: saveEveryCard } })),
+      fold('details', 'Text on the card', details),
+      colors.length > 0 && fold('colors', 'Colors', colors),
+      fold('order', 'Order of members', orderList(), RANKED_LAYOUTS.includes(layout) || layout === 'tierlist' ? h('p', { className: 'sub', text: 'This card goes by score, so your order only settles ties.' }) : ''),
+      fold('more', 'More', h('button', { text: 'Copy as text', on: { click: copyCardText } }), h('button', { text: 'Save scores and links (JSON)', on: { click: saveStageData } }), renderFolderRow(token)),
+      h('div', { className: 'finals' },
+        h('span', { className: 'sub size-note' }),
+        h('button', { className: 'go', on: { click: copyCard } }, 'Copy picture ', key('Enter')),
+        h('button', { on: { click: saveCard } }, 'Save PNG ', key('S'))));
+
+    const box = h('div', { className: `prev ${layout === 'frames' ? 'is-tall' : ''}` });
+    // Keep the old picture until the new one is ready, so nothing flashes
+    const before = screenEl.querySelector('.prev .sheet');
+    if (before) box.append(before);
+    screenEl.replaceChildren(h('section', { className: 'cardv' }, versions, box, side));
+    refreshPreview();
+    drawMinis();
+  }
+
+  function orderList() {
+    const list = h('div', { className: 'order' }, memberIds().map((id) => h('div', { data: { id }, style: { '--c': placeColor(id) } }, h('span', { text: placeName(id) }))));
+    makeSortable(list, (ids) => {
+      edit('order of members', (s) => { s.order = reorderIds(s.order, ids); });
+      renderActiveTab();
+    });
+    return list;
+  }
+
+  function cardKeys() {
+    const undo = ['Z', 'Undo', () => timeTravel(true)];
+    const copy = ['Enter', 'Copy picture', copyCard];
+    if (view.spot) return [['← →', 'Try other pictures'], ['Drag', 'Move'], ['Scroll', 'Zoom'], ['Esc', 'Done', escapeFrom()], undo, copy];
+    return [['← →', isEachCard() ? 'Members' : 'Versions'], ['1 to 5', 'Pictures each'], ['Click', 'Change a picture'], ['T', 'Group picture', () => setCard({ cardGroup: !settings.cardGroup })], undo, copy, ['S', 'Save PNG', saveCard]];
+  }
+
+  function cardKey(event, code) {
+    const digit = digitOf(code);
+    if (digit >= 1 && digit <= MAX_CARD_PICTURES) return () => setCardCount(digit);
+    const step = (by) => () => {
+      if (view.spot) tryPicture(by);
+      else if (isEachCard()) { view.page += by; renderActiveTab(); } else stepVersion(by);
+    };
+    return {
+      ArrowLeft: step(-1), ArrowRight: step(1), ArrowUp: () => stepVersion(-1), ArrowDown: () => stepVersion(1),
+      KeyT: () => setCard({ cardGroup: !settings.cardGroup }), KeyO: () => setCard(settings.cardLayout === 'solo' ? { cardLayout: 'wall' } : { cardEach: !settings.cardEach }),
+      KeyS: saveCard, Enter: copyCard, NumpadEnter: copyCard,
+    }[code];
+  }
+
   // Lets the children of a list be dragged into a new order. onDrop gets the ids in that order.
   function makeSortable(list, onDrop) {
     const items = () => Array.from(list.children);
@@ -11190,713 +12204,558 @@
     list.addEventListener('lostpointercapture', () => finish(false));
   }
 
-  let soloMemberId = ''; // Member shown by the 'One per member' card
+  // =========================================================================
+  // App only: Home. Every stage, with the one to go on with first.
+  // =========================================================================
+  const SHELF_PAGE = 40;
+  const sessionQuery = { text: '', group: '', member: '', tag: '', minScore: '', favorite: '' };
+  let shelfLimit = SHELF_PAGE;
+  let filtersOpen = false;
+  let homeNext = null; // What Enter does on Home
 
-  function renderExportTab(token) {
+  // The step a stage waits for: 'stage' (nobody to sort to), 'sort', 'rate' or 'card'
+  function stepOf(s) {
+    const members = activeSessionMembers(s);
+    if (!members.length) return 'stage';
+    if (s.staging.length) return 'sort';
+    const shown = members.filter((m) => m.frameId || normalizeScore(m.score) !== null);
+    if (!shown.length) return 'stage';
+    return shown.every((m) => normalizeScore(m.score) !== null) ? 'card' : 'rate';
+  }
+
+  async function openSavedSession(videoId, step) {
+    if (!session || session.videoId !== videoId) await loadVideoSession(videoId);
     if (!session) {
-      bodyEl.appendChild(makeEmptyState('Start or open a session on the Session tab to export a card.', 'Go to Session', () => {
-        activeTab = 'session';
-        renderActiveTab();
-      }));
+      logStatus('That stage is no longer here.', 'warn');
+      activeTab = 'home';
+      renderActiveTab();
       return;
     }
+    goTo(step || stepOf(session));
+  }
 
-    const isLook = isLookLayout(settings.cardLayout);
-    const hasSizes = LOOK_LAYOUTS.includes(settings.cardLayout);
-    const isSharp = isLook && !(hasSizes && settings.photoSize !== 'big'); // Saved with twice the pixels each way
-    const isSolo = settings.cardLayout === 'solo';
-    const [ctrlCol, previewCol] = addSplit('export-split');
-    previewCol.classList.add('sticky');
-    const ctrl = el('div', 'card');
-    ctrl.appendChild(el('strong', '', 'Card Options'));
+  // An image that fills in once its thumbnail has been read
+  function lazyThumb(frameId, props = {}) {
+    const img = h('img', { alt: '', draggable: 'false', ...props });
+    if (frameId) getThumbUrl(frameId).then((url) => { if (url) img.src = url; }).catch(() => {});
+    return img;
+  }
 
-    const addSectionLabel = (text) => {
-      const lbl = el('div', 'export-sec-label', text);
-      ctrl.appendChild(lbl);
-    };
-    const addDivider = () => {
-      ctrl.appendChild(el('div', 'export-divider'));
-    };
-
-    addSectionLabel('Layout');
-    const layoutRow = el('div', 'row');
-    for (const [key, label] of CARD_LAYOUTS) {
-      const b = el('button', `btn sm ${settings.cardLayout === key ? 'active' : ''}`, label);
-      b.type = 'button';
-      b.addEventListener('click', () => {
-        patchSettings({ cardLayout: key });
-        renderActiveTab();
-      });
-      layoutRow.appendChild(b);
+  // The four best members, best first
+  function coverOf(s, members) {
+    const shown = members.filter((m) => m.frameId).sort(compareFits).slice(0, 4);
+    if (!shown.length) {
+      const [first] = pictureList(s).map((p) => p.id);
+      return h('div', { className: 'cover is-one' }, lazyThumb(first));
     }
-    ctrl.appendChild(layoutRow);
-    if (hasSizes) {
-      const sizeRow = el('div', 'row');
-      sizeRow.appendChild(el('span', 'muted', 'Photos:'));
-      for (const [key, label] of SETTING_OPTIONS.photoSize) {
-        const b = el('button', `btn sm ${settings.photoSize === key ? 'active' : ''}`, label);
-        b.type = 'button';
-        b.setAttribute('aria-pressed', String(settings.photoSize === key));
-        b.addEventListener('click', () => {
-          patchSettings({ photoSize: key });
+    return h('div', { className: 'cover' }, shown.map((m) => lazyThumb(m.frameId, { alt: m.name, style: cropStyle(m.crop, 0.4) })));
+  }
+
+  function stageNote(s) {
+    const members = activeSessionMembers(s);
+    const { average, mvpNames } = computeSessionRatings(members);
+    const step = stepOf(s);
+    if (step === 'sort') return `${plural(s.staging.length, 'picture')} to sort`;
+    if (step === 'rate') return `${members.filter((m) => normalizeScore(m.score) !== null).length} of ${members.filter((m) => m.frameId).length} rated`;
+    return average === null ? 'No pictures sorted yet' : `${average.toFixed(1)} average, ${mvpNames.join(' and ')} best`;
+  }
+
+  function stageMenu(e, s) {
+    const open = (step) => () => openSavedSession(s.videoId, step);
+    openMenu(e, stageTitle(s).song, [
+      ['Sort', open('sort')], ['Rate', open('rate')], ['Card', open('card')], ['Edit song, show and members', open('stage')],
+      ['Open the video', () => window.open(watchUrl(s.videoId), '_blank', 'noopener')],
+      [s.pinned ? 'Unpin' : 'Pin to the top', () => togglePinned(s.videoId)],
+      ['Delete this stage…', () => askToDelete(s)],
+    ]);
+  }
+
+  function askToDelete(s) {
+    const dialog = h('dialog', { className: 'fr-dialog fr-ask' },
+      h('h2', { text: `Delete ${stageTitle(s).song}?` }),
+      h('p', { className: 'sub', text: settings.keepAllCaptures ? 'Its scores and cards go. The pictures stay in All pictures.' : 'Its scores and its pictures are deleted. This can’t be undone.' }),
+      h('div', { className: 'row' },
+        h('button', { text: 'Keep it', on: { click: () => dialog.close() } }),
+        h('button', { className: 'danger', text: 'Delete the stage', on: { click: () => {
+          dialog.close();
+          if (session && session.videoId === s.videoId) activeTab = 'home';
+          deleteSavedSession(s).catch((err) => logStatus(`Delete failed: ${err.message}`, 'err'));
+        } } })));
+    dialog.addEventListener('close', () => dialog.remove());
+    drawer.append(dialog);
+    dialog.showModal();
+  }
+
+  function shelfItem({ session: s, matched }) {
+    const { song, where } = stageTitle(s);
+    const members = activeSessionMembers(s);
+    const found = matched.slice(0, 3).map((m) => [m.name, scoreText(m), m.favorite ? '♥' : ''].filter(Boolean).join(' ')).join(', ');
+    return h('article', { on: { contextmenu: (e) => stageMenu(e, s) } },
+      h('button', { className: 'open', on: { click: () => openSavedSession(s.videoId) } },
+        coverOf(s, members),
+        h('b', { text: song }),
+        h('span', { className: 'sub', text: where || formatStageDate(new Date(s.createdAt || Date.now()).toISOString().slice(0, 10)) }),
+        h('span', { className: stepOf(s) === 'card' ? 'sub' : 'todo', text: found || stageNote(s) })),
+      s.pinned && h('span', { className: 'pin', text: 'Pinned' }),
+      h('button', { className: 'more', text: '⋯', 'aria-label': `More for ${song}`, on: { click: (e) => { e.stopPropagation(); stageMenu(e, s); } } }));
+  }
+
+  // The stage to go on with, large and with its progress
+  function nextUp(s) {
+    const { song, where } = stageTitle(s);
+    const list = pictureList(s);
+    const members = activeSessionMembers(s).filter((m) => m.frameId);
+    const step = stepOf(s);
+    const sorted = list.filter((p) => p.to).length;
+    const rated = members.filter((m) => normalizeScore(m.score) !== null).length;
+    const share = step === 'sort' ? sorted / list.length : step === 'rate' ? rated / members.length : 0;
+    const say = {
+      sort: sorted ? `${sorted} of ${list.length} pictures sorted` : `${plural(list.length, 'picture')} to sort`,
+      rate: `All sorted. ${rated} of ${plural(members.length, 'member')} rated`,
+      stage: 'Add the members to start sorting',
+    }[step];
+    homeNext = () => openSavedSession(s.videoId);
+    return h('section', { className: 'new', on: { contextmenu: (e) => stageMenu(e, s) } },
+      h('button', { className: 'open', tabindex: '-1', 'aria-hidden': 'true', on: { click: homeNext } }, lazyThumb((members[0] || {}).frameId || (list[0] || {}).id)),
+      h('div', {}, h('h1', { text: song }), h('p', { className: 'sub', text: where }), h('p', { text: say }), share > 0 && h('div', { className: 'bar' }, h('i', { style: { width: `${share * 100}%` } }))),
+      h('button', { className: 'go', on: { click: homeNext } }, { sort: 'Sort ', rate: 'Rate ', stage: 'Add members ' }[step], key('Enter')));
+  }
+
+  function drawHome(token) {
+    homeNext = null;
+    const page = h('div', { className: 'home' }, h('p', { className: 'fr-wait', text: 'Loading…' }));
+    // Keep what is there until the stages are read, so the page doesn't blink
+    if (!screenEl.querySelector('.home')) screenEl.replaceChildren(page);
+    SessionStore.listSessions().then((all) => {
+      if (token !== renderToken) return;
+      // The open stage may have changes that are not saved yet
+      const current = all.map((s) => (session && session.videoId === s.videoId ? session : s));
+      const rows = linkSessionNames(current.filter((s) => !isUntouchedSession(s)), rosters);
+      if (!rows.length) {
+        screenEl.replaceChildren(renderWelcome());
+        return;
+      }
+      const waiting = [...rows].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).find((s) => stepOf(s) !== 'card' && s.status !== 'finalized');
+      const next = waiting && nextUp(waiting);
+      const shelf = homeShelf(rows, waiting);
+      page.replaceChildren(...[next, ...shelf].filter(Boolean));
+      const top = screenEl.scrollTop;
+      const focused = shadow.activeElement && shadow.activeElement.dataset.focus;
+      screenEl.replaceChildren(page);
+      screenEl.scrollTop = top;
+      if (focused) page.querySelector(`[data-focus="${focused}"]`)?.focus();
+      drawKeys();
+    }).catch((err) => {
+      if (token === renderToken) screenEl.replaceChildren(h('p', { className: 'fr-wait', text: `Could not read the stages: ${err.message}` }));
+    });
+  }
+
+  function homeShelf(rows, waiting) {
+    const groupNames = Object.fromEntries(rosters.map((r) => [r.id, r.name]));
+    const shelf = h('div', { className: 'shelf' });
+    const summary = h('span', { className: 'sub' });
+    const search = h('input', { type: 'text', className: 'search', 'data-focus': 'search', placeholder: 'Song, show, date or member', 'aria-label': 'Search stages' });
+    search.value = sessionQuery.text;
+
+    const fill = () => {
+      const active = Object.values(sessionQuery).some(Boolean);
+      const found = searchSessions(rows, sessionQuery, groupNames)
+        .filter(({ session: s }) => active || s !== waiting)
+        .sort((a, b) => Number(Boolean(b.session.pinned)) - Number(Boolean(a.session.pinned)));
+      const limit = settings.keepAllCaptures || !settings.autoDeleteSessions ? '' : `. Only the last ${settings.maxSessions} are kept, plus pinned and finished ones`;
+      summary.textContent = `${active ? `${found.length} of ${rows.length}` : plural(rows.length, 'stage')}${limit}`;
+      shelf.replaceChildren(...found.slice(0, shelfLimit).map(shelfItem));
+      if (!found.length && active) shelf.append(h('p', { className: 'sub', text: 'No stage matches.' }));
+      if (found.length > shelfLimit) shelf.append(h('button', { text: `Show ${Math.min(SHELF_PAGE, found.length - shelfLimit)} more`, on: { click: () => { shelfLimit += SHELF_PAGE; fill(); } } }));
+    };
+    search.addEventListener('input', () => { sessionQuery.text = search.value; shelfLimit = SHELF_PAGE; fill(); });
+
+    const pick = (name, label, options) => {
+      const select = h('select', { 'aria-label': label }, new Option(label, ''), options.map(([value, text]) => new Option(text, value)));
+      if (!options.some(([value]) => value === sessionQuery[name])) sessionQuery[name] = '';
+      select.value = sessionQuery[name];
+      select.addEventListener('change', () => { sessionQuery[name] = select.value; shelfLimit = SHELF_PAGE; fill(); });
+      return select;
+    };
+    const members = rows.flatMap((s) => Object.values(s.members));
+    const sorted = (values) => [...new Set(values.filter(Boolean))].sort((a, b) => a.localeCompare(b));
+    const same = (values) => sorted(values).map((v) => [v, v]);
+    const filters = h('div', { className: 'row', hidden: !(filtersOpen || Object.entries(sessionQuery).some(([k, v]) => k !== 'text' && v)) },
+      pick('group', 'Any group', sorted(rows.map((s) => s.groupId)).map((id) => [id, groupNames[id] || id])),
+      pick('member', 'Any member', same(members.map((m) => m.name))),
+      pick('tag', 'Any tag', same(members.flatMap((m) => m.tags || []))),
+      pick('minScore', 'Any score', [9.5, 9, 8.5, 8, 7, 6].map((n) => [String(n), `${n} or more`])),
+      pick('favorite', 'Favorites or not', [['yes', 'Only favorites']]));
+    const more = pressable('Filters', !filters.hidden, () => {
+      filtersOpen = filters.hidden;
+      filters.hidden = !filtersOpen;
+      more.setAttribute('aria-pressed', String(filtersOpen));
+    });
+    fill();
+    return [h('div', { className: 'shelf-head' }, h('div', { className: 'row' }, h('h2', { text: 'Stages' }), summary, h('div', { className: 'push row' }, search, more)), filters), shelf];
+  }
+
+  function homeKeys() {
+    return [homeNext && ['Enter', 'Go on with the top one', homeNext], ['/', 'Find anything', openFind], ['Right click', 'More for a stage']].filter(Boolean);
+  }
+
+  // =========================================================================
+  // App only: Details of a stage. Song, show, date, members and everything done rarely.
+  // =========================================================================
+  function newMember(name) {
+    return { name, frameId: '', crop: normalizeCrop(null), score: null, note: '', tags: [] };
+  }
+
+  function addMembers(names) {
+    const room = MAX_MEMBERS - session.order.length;
+    const add = names.map((n) => n.trim()).filter(Boolean).slice(0, room);
+    if (!add.length) {
+      if (room <= 0) showDrawerToast(`${MAX_MEMBERS} members is the most`, 'warn');
+      return;
+    }
+    edit(`adding ${add.join(', ')}`, (s) => {
+      for (const name of add) {
+        const id = genId('m');
+        s.order.push(id);
+        s.members[id] = newMember(name);
+      }
+    });
+    renderActiveTab();
+  }
+
+  function removeMember(id) {
+    const own = ownPictures(id).map((p) => p.id);
+    edit(`removing ${placeName(id)}`, (s) => {
+      placePictures(s, own, '', pictureContext);
+      s.order = s.order.filter((x) => x !== id);
+      delete s.members[id];
+    });
+    if (own.length) showDrawerToast(`${plural(own.length, 'picture')} went back to unsorted`, 'info');
+    renderActiveTab();
+  }
+
+  function setMeta(name, value, label) {
+    edit(`editing the ${label}`, (s) => {
+      if (name === 'groupId') s.groupId = value;
+      else s.meta[name] = value;
+      if (!s.meta.manualFields.includes(name)) s.meta.manualFields.push(name);
+    }, `meta:${name}`);
+  }
+
+  function groupMembers() {
+    const group = getRosterById(session.groupId);
+    const present = new Set(memberIds().map((id) => linkedName(session.members[id].name, group)));
+    return group ? group.members.map((m) => m.name).filter((n) => !present.has(n)) : [];
+  }
+
+  function orderMembers(by) {
+    const group = getRosterById(session.groupId);
+    const place = (id) => {
+      const at = group ? group.members.findIndex((m) => m.name === linkedName(session.members[id].name, group)) : -1;
+      return at < 0 ? 999 : at;
+    };
+    edit('order of members', (s) => {
+      s.order.sort((a, b) => (by === 'score' ? compareFits(s.members[a], s.members[b]) : place(a) - place(b)));
+    });
+    renderActiveTab();
+  }
+
+  function moveMember(id, by) {
+    const at = session.order.indexOf(id);
+    const to = at + by;
+    if (to < 0 || to >= session.order.length) return;
+    edit(`moving ${placeName(id)}`, (s) => { [s.order[at], s.order[to]] = [s.order[to], s.order[at]]; });
+    renderActiveTab();
+  }
+
+  async function saveStageData() {
+    try {
+      const folder = await openDestination();
+      const { blob, filename } = await buildStageData(session);
+      logStatus(`Saved the scores and links to ${await saveFile(folder, blob, filename)}.`, 'ok');
+    } catch (err) {
+      logStatus(`Save failed: ${err.message}`, 'err');
+    }
+  }
+
+  // Scores, notes and links of one stage, without the pictures
+  async function buildStageData(s) {
+    const groupName = groupNameOf(s);
+    const link = (t) => (s.videoId ? `${watchUrl(s.videoId)}&t=${Math.floor(t)}s` : '');
+    const moment = (frameId, t) => ({ frameId, time: t, timestamp: t === null ? '' : formatTime(t), videoUrlAtTime: t === null ? '' : link(t) });
+    const list = pictureList(s, pictureTime);
+    const timeFor = (id) => (list.find((p) => p.id === id) || { time: null }).time;
+    const members = s.order.filter((id) => s.members[id]).map((id) => {
+      const m = s.members[id];
+      return {
+        name: m.name || '',
+        score: normalizeScore(m.score),
+        tier: scoreToTier(m.score) || '',
+        note: m.note || '',
+        tags: m.tags || [],
+        favorite: Boolean(m.favorite),
+        crop: m.crop || null,
+        ...(m.frameId ? moment(m.frameId, timeFor(m.frameId)) : { frameId: '', time: null, timestamp: '', videoUrlAtTime: '' }),
+        pictures: list.filter((p) => p.to === id).map((p) => ({ ...moment(p.id, p.time), onCard: s.stars.includes(p.id) })),
+      };
+    });
+    const payload = {
+      schema: 'kfr-export/1',
+      exportedAt: new Date().toISOString(),
+      videoId: videoOf(s.videoId),
+      outfit: outfitNumber(s.videoId),
+      videoUrl: s.videoId ? watchUrl(s.videoId) : '',
+      group: groupName,
+      meta: s.meta || {},
+      members,
+      staging: list.filter((p) => !p.to).map((p) => moment(p.id, p.time)),
+    };
+    const name = [groupName || 'kpop', s.meta.song, outfitLabel(s), s.meta.date, 'data'].filter(Boolean).join('_');
+    return { blob: new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }), filename: `${sanitizeFilename(name)}.json` };
+  }
+
+  // Skipped pictures are kept until someone asks for the space back
+  async function deleteSkipped() {
+    const ids = new Set(allPictures().filter((p) => p.to === SKIP_PILE).map((p) => p.id));
+    session.sorted = session.sorted.filter((x) => !ids.has(x.frameId));
+    // Undo can't bring deleted pictures back
+    undoStack.length = 0;
+    redoStack.length = 0;
+    const saved = await saveSessionNow(false);
+    if (!saved.ok) return;
+    const used = new Set((await SessionStore.listSessions()).flatMap(sessionFrameIds));
+    await SessionStore.deleteFrames([...ids].filter((id) => !used.has(id)));
+    logStatus(`Deleted ${plural(ids.size, 'skipped picture')}.`, 'ok');
+    renderActiveTab();
+  }
+
+  function drawStage() {
+    const field = (name, label, placeholder, props = {}) => {
+      const input = h('input', { type: 'text', placeholder, 'data-focus': `meta-${name}`, ...props });
+      input.value = session.meta[name] || '';
+      input.addEventListener('input', () => setMeta(name, input.value, label.toLowerCase()));
+      input.addEventListener('change', drawHead);
+      return h('label', { className: 'field' }, label, input);
+    };
+    const group = h('select', { 'data-focus': 'group' }, new Option('No group', ''), rosters.map((r) => new Option(r.name, r.id)));
+    group.value = session.groupId || '';
+    group.addEventListener('change', () => {
+      setMeta('groupId', group.value, 'group');
+      const names = groupMembers();
+      if (!memberIds().length && names.length) addMembers(names);
+      else renderActiveTab();
+    });
+
+    const count = (id) => allPictures().filter((p) => p.to === id).length;
+    const rows = memberIds().map((id, i) => {
+      const m = session.members[id];
+      const name = h('input', { type: 'text', 'data-focus': `name-${id}`, 'aria-label': `Name of member ${i + 1}` });
+      name.value = m.name;
+      name.addEventListener('input', () => edit(`renaming ${m.name}`, () => { m.name = name.value; }, `name:${id}`));
+      return h('div', { className: 'person', style: { '--c': placeColor(id) } },
+        key(MEMBER_KEYS[i] || ''),
+        m.frameId ? h('img', { alt: '', src: thumbOf(m.frameId), style: cropStyle(m.crop, 1) }) : h('span', { className: 'noimg' }),
+        name,
+        h('span', { className: 'sub', text: `${plural(count(id), 'picture')}${scoreText(m) ? `, ${scoreText(m)}` : ''}` }),
+        h('button', { className: 'flat', text: '↑', 'aria-label': `Move ${m.name} up`, disabled: i === 0, on: { click: () => moveMember(id, -1) } }),
+        h('button', { className: 'flat', text: '↓', 'aria-label': `Move ${m.name} down`, disabled: i === memberIds().length - 1, on: { click: () => moveMember(id, 1) } }),
+        h('button', { className: 'flat', text: 'Remove', 'aria-label': `Remove ${m.name}`, on: { click: () => removeMember(id) } }));
+    });
+    const add = h('input', { type: 'text', 'data-focus': 'add-member', placeholder: 'Add a name, or several with commas', 'aria-label': 'Add members' });
+    add.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' || !add.value.trim()) return;
+      e.preventDefault();
+      const names = add.value.split(/[,、\n]/);
+      add.value = '';
+      addMembers(names);
+    });
+    const missing = groupMembers();
+    const skipped = count(SKIP_PILE);
+    const next = nextStep();
+
+    screenEl.replaceChildren(h('div', { className: 'details' },
+      h('section', {},
+        h('h2', { text: 'Stage' }),
+        h('div', { className: 'pair' }, field('song', 'Song', 'Whiplash'), h('label', { className: 'field' }, 'Group', group)),
+        h('div', { className: 'pair' }, field('show', 'Show', 'Inkigayo'), field('date', 'Date', 'YYYY-MM-DD')),
+        h('div', { className: 'pair' }, field('era', 'Era', 'Whiplash', { maxlength: 40 }), field('outfitName', 'Outfit name', `Outfit ${outfitNumber(session.videoId)}`, { maxlength: 24 })),
+        field('videoTitle', 'Video title', 'Short title for the bottom of the card'),
+        videoOutfits.length > 1 && h('div', {}, h('h3', { text: 'Outfits in this video' }), h('div', { className: 'seg wrap' }, videoOutfits.map((id) =>
+          pressable(outfitTabLabel(id), id === session.videoId, () => { if (id !== session.videoId) loadVideoSession(id); })))),
+        h('div', { className: 'row' },
+          h('button', { text: 'Open the video', on: { click: () => window.open(watchUrl(session.videoId), '_blank', 'noopener') } }),
+          pressable(session.pinned ? 'Pinned' : 'Pin', session.pinned, () => togglePinned(session.videoId)),
+          pressable(session.status === 'finalized' ? 'Finished' : 'Mark as finished', session.status === 'finalized', () => {
+            edit('marking as finished', (s) => { s.status = s.status === 'finalized' ? 'draft' : 'finalized'; });
+            renderActiveTab();
+          }))),
+      h('section', {},
+        h('div', { className: 'row' }, h('h2', { text: 'Members' }),
+          rows.length > 1 && h('div', { className: 'push row' },
+            h('button', { className: 'flat', text: 'Best first', on: { click: () => orderMembers('score') } }),
+            getRosterById(session.groupId) && h('button', { className: 'flat', text: 'Group order', on: { click: () => orderMembers('group') } }))),
+        h('div', { className: 'people' }, rows),
+        rows.length < MAX_MEMBERS && add,
+        missing.length > 0 && rows.length < MAX_MEMBERS && h('div', { className: 'row' },
+          missing.length > 1 && h('button', { text: `Add all ${missing.length}`, on: { click: () => addMembers(missing) } }),
+          missing.map((name) => h('button', { className: 'flat', text: `+ ${name}`, on: { click: () => addMembers([name]) } }))),
+        next !== 'stage' && h('button', { className: 'go', on: { click: () => goTo(next) } }, `${{ sort: 'Sort', rate: 'Rate', card: 'Card' }[next]} `, key('Enter'))),
+      h('section', {},
+        h('h2', { text: 'Files' }),
+        h('div', { className: 'row' },
+          h('button', { text: 'Save all pictures', on: { click: (e) => runSave(e.currentTarget, () => {
+            const ids = new Set(sessionFrameIds(session));
+            return savePictures(() => loadCaptureRows((f) => ids.has(f.id)), ['fit-rater', session.meta.song || videoOf(session.videoId), today()].join('-'));
+          }) } }),
+          h('button', { text: 'Save scores and links', on: { click: saveStageData } }),
+          h('button', { text: 'Copy as text', on: { click: copyCardText } })),
+        renderEnhanceCard(),
+        h('div', { className: 'row' },
+          skipped > 0 && h('button', { className: 'danger', text: `Delete ${plural(skipped, 'skipped picture')}`, on: { click: (e) => armInlineConfirm('delete-skipped', e.currentTarget, 'Delete them for good?', () => {
+            deleteSkipped().catch((err) => logStatus(`Delete failed: ${err.message}`, 'err'));
+          }) } }),
+          h('button', { className: 'danger', text: 'Delete this stage…', on: { click: () => askToDelete(session) } })))));
+  }
+
+  function stageKey(event, code) {
+    if (code !== 'Enter' && code !== 'NumpadEnter') return null;
+    const next = nextStep();
+    return next === 'stage' ? null : () => goTo(next);
+  }
+
+  // =========================================================================
+  // App only: the pages outside a stage, and what the app adds to Groups and Settings
+  // =========================================================================
+  function renderAppTab(token) {
+    if (activeTab === 'captures') renderCapturesTab(token);
+    else if (activeTab === 'library') renderLibraryTab(token);
+    else if (activeTab === 'stats') renderFromSessions(token, renderHistoryStats);
+    else if (activeTab === 'compare') renderFromSessions(token, renderHistoryCompare);
+    else if (activeTab === 'settings') renderAppSettingsTab(token);
+  }
+
+  // Draws a page that needs every saved stage
+  function renderFromSessions(token, draw) {
+    const wait = el('div', 'muted', 'Loading…');
+    bodyEl.appendChild(wait);
+    SessionStore.listSessions().then((all) => {
+      if (token !== renderToken) return;
+      wait.remove();
+      const groupNames = Object.fromEntries(rosters.map((r) => [r.id, r.name]));
+      draw(linkSessionNames(all.filter((s) => !isUntouchedSession(s)), rosters), groupNames, token);
+    }).catch((err) => {
+      if (token === renderToken) wait.textContent = `Error: ${err.message}`;
+    });
+  }
+
+  // Spellings in saved sessions that match nobody in the group
+  function renderNamesToLink(pickerCol, cur, token) {
+    if (!cur || !cur.members.length) return;
+    const linkCard = el('div', 'card');
+    SessionStore.listSessions().then((all) => {
+      const names = token === renderToken ? unlinkedNames(all.filter((s) => !isUntouchedSession(s)), cur) : [];
+      if (!names.length) return;
+      linkCard.appendChild(el('strong', '', 'Names to link'));
+      linkCard.appendChild(el('div', 'muted', `Your ${cur.name} stages use these names, but nobody in the group has them. Pick who each one is, and Stats counts them as one person.`));
+      for (const name of names) {
+        const row = el('label', 'field', name);
+        const pick = document.createElement('select');
+        pick.appendChild(new Option('Not linked', ''));
+        cur.members.forEach((m, i) => pick.appendChild(new Option(m.name, String(i))));
+        pick.addEventListener('change', () => {
+          const member = pick.value !== '' && cur.members[Number(pick.value)];
+          if (!member || !addAlias(cur, member, name)) return;
+          RosterStore.saveRosters(rosters);
+          logStatus(`Linked "${name}" to ${member.name}.`, 'ok');
           renderActiveTab();
         });
-        sizeRow.appendChild(b);
+        row.appendChild(pick);
+        linkCard.appendChild(row);
       }
-      ctrl.appendChild(sizeRow);
-    }
-    const soloMembers = isSolo
-      ? lookOrder(settings, session.order.map((id) => ({ ...session.members[id], id })).filter((m) => m.name && (settings.includeMissing || m.frameId))).map((x) => x.member)
-      : [];
-    if (!soloMembers.some((m) => m.id === soloMemberId)) soloMemberId = soloMembers.length ? soloMembers[0].id : '';
-    if (soloMembers.length) {
-      const lbl = el('label', 'field', 'Member');
-      const sel = document.createElement('select');
-      for (const m of soloMembers) sel.appendChild(new Option(m.name, m.id));
-      sel.value = soloMemberId;
-      sel.addEventListener('change', () => {
-        soloMemberId = sel.value;
-        renderActiveTab();
-      });
-      lbl.appendChild(sel);
-      ctrl.appendChild(lbl);
-      const saveAllLabel = `Save all ${soloMembers.length} members`;
-      const saveAll = el('button', 'btn sm', saveAllLabel);
-      saveAll.type = 'button';
-      saveAll.addEventListener('click', async () => {
-        saveAll.disabled = true;
-        try {
-          const folder = await openDestination();
-          let where = '';
-          for (let i = 0; i < soloMembers.length; i++) {
-            const m = soloMembers[i];
-            if (saveAll.isConnected) saveAll.textContent = `Saving ${i + 1}/${soloMembers.length}…`;
-            const canvas = await renderActiveCard({ soloId: m.id });
-            where = await saveFile(folder, await canvasToBlob(canvas, 'image/png', 1), getFilename(m.name));
-          }
-          logStatus(`Saved ${soloMembers.length} pictures to ${where}.`, 'ok');
-        } catch (err) {
-          logStatus(`Save failed: ${err.message}`, 'err');
-        } finally {
-          if (saveAll.isConnected) {
-            saveAll.textContent = saveAllLabel;
-            saveAll.disabled = false;
-          }
-        }
-      });
-      ctrl.appendChild(saveAll);
-    }
-    if (settings.cardLayout === 'frames') ctrl.appendChild(el('div', 'muted', 'Shows every photo whole, without your crop. The picture gets taller with each member.'));
+      pickerCol.appendChild(linkCard);
+    }).catch((err) => logStatus(`Could not check names: ${err.message}`, 'warn'));
+  }
 
-    const presetRow = el('div', 'row');
-    presetRow.appendChild(el('span', 'muted', 'Presets:'));
-    const exportPresets = [
-      ['Minimal', 'Clean portrait grid with scores only', {
-        cardLayout: 'grid', showScores: true, showAverage: false, showMvp: false,
-        showRankStrip: false, showNotesOnCard: false, includeMissing: false,
-        cardWatermark: false, showVideoUrlOnCard: false,
-      }],
-      ['Full Stats', 'All ratings, notes, rank strip, MVP, and missing members', {
-        cardLayout: 'grid', showScores: true, showAverage: true, showMvp: true,
-        showRankStrip: true, showNotesOnCard: true, includeMissing: true,
-        cardWatermark: false,
-      }],
-      ['Social 4:5', 'Portrait 4:5 share card ready for posts', {
-        cardLayout: 'grid', cardAspect: '4:5', showScores: true, showAverage: true,
-        showMvp: true, showRankStrip: false, showNotesOnCard: true,
-        includeMissing: false, cardWatermark: Boolean(settings.handle), showVideoUrlOnCard: false,
-      }],
-    ];
-    for (const [label, tip, patch] of exportPresets) {
-      const isPresetActive = Object.entries(patch).every(([k, v]) => settings[k] === v);
-      const pb = el('button', `btn sm ${isPresetActive ? 'active' : ''}`, label);
-      pb.type = 'button';
-      pb.title = tip;
-      pb.setAttribute('aria-pressed', isPresetActive ? 'true' : 'false');
-      pb.addEventListener('click', () => {
-        patchSettings(patch);
-        showDrawerToast(`Applied "${label}" preset.`, 'info');
-        renderActiveTab();
-      });
-      presetRow.appendChild(pb);
-    }
-    const savePresetBtn = el('button', 'btn sm', '+ Save');
-    savePresetBtn.type = 'button';
-    savePresetBtn.title = 'Save these card options as a preset. The footer caption and era badge are not included.';
-    presetRow.appendChild(savePresetBtn);
-    ctrl.appendChild(presetRow);
+  function renderAppSettingsTab(token) {
+    const [leftCol, rightCol] = addSplit('even');
+    leftCol.append(renderTagsCard(), renderRatingCard());
+    rightCol.append(renderAppBackupCard(token), renderFilesCard(token));
+  }
 
-    const customPresetWrap = el('div', 'row');
-    customPresetWrap.style.gap = '4px';
-    const savedSetups = Array.isArray(settings.setups) ? settings.setups : [];
-    for (let sIdx = 0; sIdx < savedSetups.length; sIdx++) {
-      const setup = savedSetups[sIdx];
-      const vals = pickSetupValues(setup.values, CARD_SETUP_KEYS);
-      if (Object.keys(vals).length === 0) continue;
-      const isCustomActive = Object.entries(vals).every(([k, v]) => settings[k] === v);
-      const chip = el('span', `preset-chip ${isCustomActive ? 'active' : ''}`);
-      const applyBtn = el('button', `btn sm ${isCustomActive ? 'active' : ''}`, setup.name);
-      applyBtn.type = 'button';
-      applyBtn.title = `Apply saved preset "${setup.name}"`;
-      applyBtn.addEventListener('click', () => {
-        patchSettings(vals);
-        showDrawerToast(`Applied preset "${setup.name}".`, 'info');
-        renderActiveTab();
-      });
-      const delBtn = el('button', 'btn sm danger stage-del', '×');
-      delBtn.type = 'button';
-      delBtn.title = `Delete saved preset "${setup.name}"`;
-      delBtn.addEventListener('click', () => {
-        armInlineConfirm(`del-exp-preset-${sIdx}`, delBtn, '?', () => {
-          settings.setups = savedSetups.filter((_, i) => i !== sIdx);
-          RosterStore.saveSettings(settings);
-          showDrawerToast(`Deleted preset "${setup.name}".`, 'info');
-          renderActiveTab();
-        });
-      });
-      chip.append(applyBtn, delBtn);
-      customPresetWrap.appendChild(chip);
-    }
-    if (customPresetWrap.childElementCount > 0) ctrl.appendChild(customPresetWrap);
-
-    const savePresetRow = el('div', 'row');
-    savePresetRow.style.display = 'none';
-    const presetNameInp = document.createElement('input');
-    presetNameInp.type = 'text';
-    presetNameInp.maxLength = 40;
-    presetNameInp.placeholder = 'Preset name…';
-    presetNameInp.style.width = '150px';
-    const presetDoSave = el('button', 'btn sm primary', 'Save');
-    presetDoSave.type = 'button';
-    const presetCancel = el('button', 'btn sm', 'Cancel');
-    presetCancel.type = 'button';
-    const commitPreset = () => {
-      const name = presetNameInp.value.trim().slice(0, 40);
-      if (!name) return;
-      const list = Array.isArray(settings.setups) ? [...settings.setups] : [];
-      const existing = list.findIndex((x) => x.name.toLowerCase() === name.toLowerCase());
-      const entry = { name, values: pickSetupValues(settings, CARD_SETUP_KEYS) };
-      if (existing >= 0) {
-        list[existing] = entry;
-      } else {
-        if (list.length >= MAX_SETUPS) {
-          showDrawerToast(`Delete a preset first (${MAX_SETUPS} max).`, 'warn');
-          return;
-        }
-        list.push(entry);
-      }
-      settings.setups = list;
-      RosterStore.saveSettings(settings);
-      showDrawerToast(`Saved preset "${name}".`, 'ok');
+  function renderTagsCard() {
+    const tags = settings.tags || DEFAULT_TAGS;
+    const save = (next) => {
+      settings.tags = next;
+      settings = RosterStore.saveSettings(settings);
       renderActiveTab();
     };
-    savePresetBtn.addEventListener('click', () => {
-      savePresetRow.style.display = savePresetRow.style.display === 'none' ? 'flex' : 'none';
-      if (savePresetRow.style.display === 'flex') presetNameInp.focus();
-    });
-    presetDoSave.addEventListener('click', commitPreset);
-    presetCancel.addEventListener('click', () => {
-      presetNameInp.value = '';
-      savePresetRow.style.display = 'none';
-    });
-    presetNameInp.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        commitPreset();
-      } else if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        presetNameInp.value = '';
-        savePresetRow.style.display = 'none';
-      }
-    });
-    savePresetRow.append(presetNameInp, presetDoSave, presetCancel);
-    ctrl.appendChild(savePresetRow);
-
     const row = el('div', 'row');
-    if (settings.cardLayout !== 'tierlist' && settings.cardLayout !== 'frames') {
-      for (const key of ['4:5', '1:1']) {
-        const b = el('button', `btn sm ${settings.cardAspect === key ? 'active' : ''}`, isSharp ? (key === '4:5' ? '4:5 (2160×2700)' : '1:1 (2160×2160)') : (key === '4:5' ? '4:5 (1080×1350)' : '1:1 (1080×1080)'));
-        b.type = 'button';
-        b.addEventListener('click', () => {
-          settings.cardAspect = key;
-          RosterStore.saveSettings(settings);
-          renderActiveTab();
-        });
-        row.appendChild(b);
-      }
-      ctrl.appendChild(row);
+    for (const tag of tags) {
+      const pill = el('button', 'tag-pill', `${tag} ×`);
+      pill.type = 'button';
+      pill.title = 'Remove from the list. Members who have it keep it.';
+      pill.addEventListener('click', () => save(tags.filter((t) => t !== tag)));
+      row.appendChild(pill);
     }
-
-    addDivider();
-    addSectionLabel('Toggles');
-
-    const incMissing = el('label', 'row');
-    const incCb = document.createElement('input');
-    incCb.type = 'checkbox';
-    incCb.checked = settings.includeMissing;
-    incCb.addEventListener('change', () => {
-      settings.includeMissing = incCb.checked;
-      RosterStore.saveSettings(settings);
-      renderActiveTab();
+    const inp = document.createElement('input');
+    inp.type = 'text';
+    inp.className = 'tag-input';
+    inp.placeholder = '+ tag';
+    inp.addEventListener('keydown', (e) => {
+      const nextTag = inp.value.trim();
+      if (e.key !== 'Enter' || !nextTag) return;
+      e.preventDefault();
+      if (tags.some((t) => t.toLowerCase() === nextTag.toLowerCase())) {
+        logStatus('That tag is already in the list.', 'info');
+        return;
+      }
+      save([...tags, nextTag]);
     });
-    incMissing.appendChild(incCb);
-    incMissing.appendChild(el('span', 'muted', 'Include members without photos'));
-    ctrl.appendChild(incMissing);
+    row.appendChild(inp);
+    const card = makeCard('Tags', el('div', 'muted', 'The tags offered on Rate, in the order of their keys. Click one to remove it.'), row);
+    if (settings.tags) {
+      const reset = el('button', 'btn sm', 'Reset to the built-in tags');
+      reset.type = 'button';
+      reset.addEventListener('click', () => save(null));
+      card.appendChild(reset);
+    }
+    return card;
+  }
 
-    const showNotes = el('label', 'row');
-    const noteCb = document.createElement('input');
-    noteCb.type = 'checkbox';
-    noteCb.checked = settings.showNotesOnCard;
-    noteCb.addEventListener('change', () => {
-      settings.showNotesOnCard = noteCb.checked;
-      RosterStore.saveSettings(settings);
-      renderActiveTab();
-    });
-    showNotes.appendChild(noteCb);
-    showNotes.appendChild(el('span', 'muted', 'Show notes/tags on tiles'));
-    ctrl.appendChild(showNotes);
-
-    const toggle = (key, label) => makeCheckbox(label, settings[key], (on) => {
-      patchSettings({ [key]: on });
-      renderActiveTab();
-    });
-    ctrl.append(
-      toggle('showScores', 'Show scores and tier colors'),
-      toggle('showAverage', 'Show the average'),
-      toggle('showMvp', 'Show the MVP')
+  function renderRatingCard() {
+    const cuts = settings.tierCuts || DEFAULT_TIER_CUTS;
+    const grid = el('div', 'grid-2');
+    for (const t of ['S', 'A', 'B', 'C']) {
+      const lbl = el('label', 'field', `${t} starts at`);
+      const inp = document.createElement('input');
+      inp.type = 'number';
+      inp.min = '1.5';
+      inp.max = '10';
+      inp.step = '0.5';
+      inp.value = String(cuts[t]);
+      inp.addEventListener('change', () => {
+        patchSettings({ tierCuts: normalizeTierCuts({ ...cuts, [t]: inp.value }) });
+        renderActiveTab();
+      });
+      lbl.appendChild(inp);
+      grid.appendChild(lbl);
+    }
+    const card = makeCard(
+      'Rating',
+      grid,
+      el('div', 'muted', 'Each starts below the one before it. Saved scores stay the same, and their tier letters follow these cutoffs.'),
+      makeCheckbox('Start new stages with the whole group', settings.startWithRoster, (on) => patchSettings({ startWithRoster: on }))
     );
-    if (!isLook) ctrl.appendChild(toggle('showRankStrip', 'Show Top 3 ranking strip'));
-
-    addDivider();
-    addSectionLabel('Theme');
-    if (hasSizes) ctrl.append(makeSelect('lookColors', 'Colors', renderActiveTab));
-    else if (!isLook) ctrl.append(makeGrid(makeSelect('cardTheme', 'Color', renderActiveTab), makeSelect('cardColumns', 'Columns', renderActiveTab)));
-
-    if (!isLook && settings.cardTheme === 'custom') {
-      const customWrap = el('div', 'field');
-      const colorRow = el('div', 'row');
-      colorRow.style.gap = '10px';
-      colorRow.style.alignItems = 'center';
-      let colorTimer = null;
-      const makeColorPicker = (key, label, fallback) => {
-        const wrap = el('label', 'row');
-        wrap.style.gap = '6px';
-        const inp = document.createElement('input');
-        inp.type = 'color';
-        inp.value = normalizeHexColor(settings[key], fallback);
-        inp.style.width = '30px';
-        inp.style.height = '24px';
-        inp.style.padding = '0';
-        inp.style.border = '1px solid #3f3f52';
-        inp.style.borderRadius = '4px';
-        inp.style.background = 'transparent';
-        inp.style.cursor = 'pointer';
-        const hexTxt = el('span', 'hex-readout', inp.value);
-        inp.addEventListener('input', () => {
-          const val = normalizeHexColor(inp.value, fallback);
-          hexTxt.textContent = val;
-          patchSettings({ [key]: val });
-          if (colorTimer) cancelTimer(colorTimer);
-          colorTimer = trackTimeout(() => {
-            colorTimer = null;
-            if (token === renderToken) refreshPreview();
-          }, 120);
-        });
-        wrap.append(inp, el('span', 'muted', label), hexTxt);
-        return wrap;
-      };
-      const resetColors = el('button', 'btn sm', 'Reset');
-      resetColors.type = 'button';
-      resetColors.addEventListener('click', () => {
-        if (colorTimer) { cancelTimer(colorTimer); colorTimer = null; }
-        patchSettings({ customThemeBg: '#0f0f14', customThemeAccent: '#8b5cf6' });
+    if (settings.tierCuts) {
+      const reset = el('button', 'btn sm', 'Reset the cutoffs');
+      reset.type = 'button';
+      reset.addEventListener('click', () => {
+        patchSettings({ tierCuts: null });
         renderActiveTab();
       });
-      colorRow.append(
-        makeColorPicker('customThemeBg', 'Background', '#0f0f14'),
-        makeColorPicker('customThemeAccent', 'Accent', '#8b5cf6'),
-        resetColors
-      );
-      const swatchRow = el('div', 'swatch-row');
-      swatchRow.appendChild(el('span', 'muted', 'Quick palettes:'));
-      for (const [label, bg, accent] of [
-        ['Magenta', '#140c14', '#ec4899'],
-        ['Ocean', '#09121c', '#38bdf8'],
-        ['Purple', '#110e1c', '#a855f7'],
-        ['Forest', '#0a1410', '#10b981'],
-        ['Cream', '#f7f4ff', '#7c3aed'],
-      ]) {
-        const sw = el('button', 'swatch-btn');
-        sw.type = 'button';
-        sw.title = `${label} (${bg} / ${accent})`;
-        sw.style.background = `linear-gradient(135deg, ${bg} 50%, ${accent} 50%)`;
-        sw.addEventListener('click', () => {
-          if (colorTimer) { cancelTimer(colorTimer); colorTimer = null; }
-          patchSettings({ customThemeBg: bg, customThemeAccent: accent });
-          renderActiveTab();
-        });
-        swatchRow.appendChild(sw);
-      }
-      customWrap.append(colorRow, swatchRow);
-      ctrl.appendChild(customWrap);
+      card.appendChild(reset);
     }
-
-    const extraDetails = document.createElement('details');
-    extraDetails.className = 'kfr-details';
-    if (settings.cardFooter || settings.cardEraBadge || settings.showVideoUrlOnCard || (!isLook && (settings.cardAccentFrame !== 'none' || settings.cardWatermark))) {
-      extraDetails.open = true;
-    }
-    extraDetails.appendChild(el('summary', '', isLook ? 'Style extras (Footer, Era badge, Link)' : 'Style extras (Footer, Era badge, Frame, Watermark)'));
-    const extraBody = el('div', 'kfr-details-body');
-
-    const footerLbl = el('label', 'field', 'Footer caption (optional)');
-    const footerInp = document.createElement('input');
-    footerInp.type = 'text';
-    footerInp.maxLength = 80;
-    footerInp.placeholder = 'e.g. Best stage of the era · @handle';
-    footerInp.value = settings.cardFooter || '';
-    let footerTimer = null;
-    footerInp.addEventListener('input', () => {
-      const val = footerInp.value.slice(0, 80);
-      patchSettings({ cardFooter: val });
-      if (footerTimer) cancelTimer(footerTimer);
-      footerTimer = trackTimeout(() => {
-        footerTimer = null;
-        if (token === renderToken) refreshPreview();
-      }, 220);
-    });
-    footerLbl.appendChild(footerInp);
-    extraBody.appendChild(footerLbl);
-
-    const eraLbl = el('label', 'field', 'Era badge (optional)');
-    const eraInp = document.createElement('input');
-    eraInp.type = 'text';
-    eraInp.maxLength = 24;
-    eraInp.placeholder = 'e.g. Comeback, Encore, Tour';
-    eraInp.value = settings.cardEraBadge || '';
-    let eraTimer = null;
-    eraInp.addEventListener('input', () => {
-      const val = normalizeEraBadge(eraInp.value);
-      patchSettings({ cardEraBadge: val });
-      if (eraTimer) cancelTimer(eraTimer);
-      eraTimer = trackTimeout(() => {
-        eraTimer = null;
-        if (token === renderToken) refreshPreview();
-      }, 220);
-    });
-    eraLbl.appendChild(eraInp);
-    extraBody.appendChild(eraLbl);
-
-    const frameLbl = el('label', 'field', 'Frame accent');
-    const frameSel = document.createElement('select');
-    for (const [val, label] of [
-      ['none', 'None'],
-      ['thin', 'Thin border'],
-      ['double', 'Double hairline'],
-      ['glow', 'Soft glow'],
-    ]) {
-      frameSel.appendChild(new Option(label, val));
-    }
-    frameSel.value = normalizeAccentFrame(settings.cardAccentFrame);
-    frameSel.addEventListener('change', () => {
-      patchSettings({ cardAccentFrame: frameSel.value });
-      if (token === renderToken) refreshPreview();
-    });
-    frameLbl.appendChild(frameSel);
-    if (!isLook) extraBody.appendChild(frameLbl);
-
-    const wmLabel = settings.handle
-      ? `Subtle @${settings.handle.replace(/^@/, '')} watermark`
-      : 'Subtle @handle watermark (set handle in Settings)';
-    if (!isLook) extraBody.appendChild(toggle('cardWatermark', wmLabel));
-    extraBody.appendChild(toggle('showVideoUrlOnCard', 'Show YouTube link on card'));
-    extraDetails.appendChild(extraBody);
-    ctrl.appendChild(extraDetails);
-
-    // Quick member order strip right beside the live preview
-    if (session.order.length > 1) {
-      const ordWrap = el('div', 'field');
-      ordWrap.appendChild(el('span', 'muted', 'Quick order: drag a name to move it'));
-      const chips = el('div', 'order-chips');
-      session.order.forEach((mid, idx) => {
-        const m = session.members[mid];
-        if (!m) return;
-        const chip = el('span', 'order-chip');
-        chip.dataset.id = mid;
-        const left = el('button', 'chip-arrow', '←');
-        left.type = 'button';
-        left.disabled = idx === 0;
-        left.title = `Move ${m.name} left`;
-        left.addEventListener('click', () => {
-          if (idx <= 0) return;
-          pushUndo(`Move ${m.name}`, session);
-          [session.order[idx - 1], session.order[idx]] = [session.order[idx], session.order[idx - 1]];
-          scheduleSave();
-          renderActiveTab();
-        });
-        const right = el('button', 'chip-arrow', '→');
-        right.type = 'button';
-        right.disabled = idx === session.order.length - 1;
-        right.title = `Move ${m.name} right`;
-        right.addEventListener('click', () => {
-          if (idx >= session.order.length - 1) return;
-          pushUndo(`Move ${m.name}`, session);
-          [session.order[idx], session.order[idx + 1]] = [session.order[idx + 1], session.order[idx]];
-          scheduleSave();
-          renderActiveTab();
-        });
-        chip.append(left, el('span', 'chip-idx', String(idx + 1)), el('span', '', m.name), right);
-        chips.appendChild(chip);
-      });
-      makeSortable(chips, (ids, movedId) => {
-        pushUndo(`Move ${session.members[movedId] ? session.members[movedId].name : 'member'}`, session);
-        session.order = reorderIds(session.order, ids);
-        scheduleSave();
-        renderActiveTab();
-      });
-      ordWrap.appendChild(chips);
-      const isRanked = settings.cardLayout === 'tierlist' || (RANKED_LAYOUTS.includes(settings.cardLayout) && !isSolo && settings.showScores);
-      if (isRanked) ordWrap.appendChild(el('span', 'muted', 'This card goes by score, so your order only settles ties.'));
-      ctrl.appendChild(ordWrap);
-    }
-
-    addDivider();
-    addSectionLabel('Actions');
-
-    const actRow = el('div', 'row');
-    const copyBtn = el('button', 'btn primary', 'Copy PNG');
-    copyBtn.type = 'button';
-    const dlBtn = el('button', 'btn', 'Save PNG');
-    dlBtn.type = 'button';
-    const copyTxtBtn = el('button', 'btn', 'Copy Text');
-    copyTxtBtn.type = 'button';
-    copyTxtBtn.title = 'Copy a Markdown-formatted text summary of this session';
-
-    // The preview is drawn at normal size to stay quick
-    const renderActiveCard = ({ soloId = soloMemberId, preview = false } = {}) => {
-      const r = getRosterById(session.groupId);
-      if (isLook) return renderLookCard(session, settings, r ? r.name : '', { scale: isSharp && !preview ? 2 : 1, soloId });
-      return settings.cardLayout === 'tierlist'
-        ? renderTierListCard(session, settings, r ? r.name : '')
-        : renderCard(session, settings, r ? r.name : '');
-    };
-
-    const getFilename = (memberName) => {
-      const r = getRosterById(session.groupId);
-      const shape = settings.cardAspect.replace(':', 'x');
-      const layoutTag = settings.cardLayout === 'tierlist' ? 'tierlist' : isLook ? [settings.cardLayout, hasSizes && isSharp && 'big', isSolo && (memberName || (session.members[soloMemberId] || {}).name), settings.cardLayout !== 'frames' && shape].filter(Boolean).join('_') : shape;
-      const base = [r ? r.name : 'kpop', session.meta && session.meta.song, outfitLabel(session), session.meta && session.meta.date, layoutTag].filter(Boolean).join('_');
-      return `${sanitizeFilename(base)}.png`;
-    };
-
-    dlBtn.addEventListener('click', async () => {
-      try {
-        const folder = await openDestination();
-        const canvas = await renderActiveCard();
-        const blob = await canvasToBlob(canvas, 'image/png', 1);
-        logStatus(`Saved the card to ${await saveFile(folder, blob, getFilename())}.`, 'ok');
-      } catch (err) {
-        logStatus(`Save failed: ${err.message}`, 'err');
-      }
-    });
-
-    copyTxtBtn.addEventListener('click', () => {
-      const r = getRosterById(session.groupId);
-      const text = buildTextSummary(session, r ? r.name : '', settings);
-      const win = isPopoutOpen() ? popoutWindow : window;
-      if (win.navigator.clipboard && typeof win.navigator.clipboard.writeText === 'function') {
-        win.navigator.clipboard.writeText(text)
-          .then(() => logStatus('Copied text summary to clipboard.', 'ok'))
-          .catch((err) => logStatus(`Copy text failed: ${err.message}`, 'err'));
-      } else {
-        logStatus('Clipboard text API unavailable in this browser.', 'warn');
-      }
-    });
-
-    copyBtn.addEventListener('click', () => {
-      // Pass blob promise synchronously inside click gesture for Safari/Firefox/Chrome compatibility
-      const blobPromise = renderActiveCard().then((canvas) =>
-        canvasToBlob(canvas, 'image/png', 1)
-      );
-      // Copying only works from the window that has focus
-      const win = isPopoutOpen() ? popoutWindow : window;
-      if (win.navigator.clipboard && typeof win.ClipboardItem === 'function') {
-        win.navigator.clipboard
-          .write([new win.ClipboardItem({ 'image/png': blobPromise })])
-          .then(() => logStatus('Copied PNG card to clipboard.', 'ok'))
-          .catch(async (err) => {
-            logStatus(`Clipboard copy failed (${err.message}); downloading instead.`, 'warn');
-            try {
-              downloadBlob(await blobPromise, getFilename());
-            } catch (e2) {
-              logStatus(`Download fallback failed: ${e2.message}`, 'err');
-            }
-          });
-      } else {
-        logStatus('ClipboardItem unavailable; downloading instead.', 'warn');
-        blobPromise
-          .then((b) => downloadBlob(b, getFilename()))
-          .catch((e2) => logStatus(`Download failed: ${e2.message}`, 'err'));
-      }
-    });
-
-    const buildExportJsonBlob = async (sess) => {
-      const r = getRosterById(sess.groupId);
-      const groupName = r ? r.name : '';
-      const members = [];
-      for (let idx = 0; idx < sess.order.length; idx++) {
-        const mid = sess.order[idx];
-        const m = sess.members[mid];
-        if (!m) continue;
-        const rec = m.frameId ? await SessionStore.getFrame(m.frameId) : null;
-        const t = rec && Number.isFinite(rec.time) ? Number(rec.time.toFixed(3)) : null;
-        const urlAt = t !== null && sess.videoId
-          ? `${watchUrl(sess.videoId)}&t=${Math.floor(t)}s`
-          : '';
-        members.push({
-          index: idx + 1,
-          memberId: mid,
-          name: m.name,
-          score: m.score,
-          favorite: Boolean(m.favorite),
-          tier: scoreToTier(m.score),
-          tags: Array.isArray(m.tags) ? m.tags : [],
-          notes: m.note || '',
-          crop: m.crop || null,
-          frameId: m.frameId || '',
-          originalFrameId: m.originalFrameId || '',
-          enhanced: Boolean(rec && rec.info && rec.info.enhanced),
-          time: t,
-          timestamp: t !== null ? formatTime(t) : '',
-          videoUrlAtTime: urlAt,
-        });
-      }
-      const staging = [];
-      for (const st of (Array.isArray(sess.staging) ? sess.staging : [])) {
-        if (!st || !st.frameId) continue;
-        const rec = await SessionStore.getFrame(st.frameId);
-        const rawT = rec && Number.isFinite(rec.time) ? rec.time : (Number.isFinite(st.time) ? st.time : null);
-        const t = rawT !== null ? Number(rawT.toFixed(3)) : null;
-        staging.push({
-          frameId: st.frameId,
-          time: t,
-          timestamp: t !== null ? formatTime(t) : '',
-          videoUrlAtTime: t !== null && sess.videoId
-            ? `${watchUrl(sess.videoId)}&t=${Math.floor(t)}s`
-            : '',
-        });
-      }
-      const payload = {
-        schema: 'kfr-export/1',
-        exportedAt: new Date().toISOString(),
-        videoId: videoOf(sess.videoId),
-        outfit: outfitNumber(sess.videoId),
-        videoUrl: sess.videoId ? watchUrl(sess.videoId) : '',
-        group: groupName,
-        meta: sess.meta || {},
-        members,
-        staging,
-      };
-      const base = [groupName || 'kpop', sess.meta && sess.meta.song, outfitLabel(sess), sess.meta && sess.meta.date, 'data'].filter(Boolean).join('_');
-      return { blob: new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }), filename: `${sanitizeFilename(base)}.json` };
-    };
-
-    const saveJsonBtn = el('button', 'btn sm', 'Save JSON');
-    saveJsonBtn.type = 'button';
-    saveJsonBtn.title = 'Save session data with per-photo video timestamps as JSON';
-    saveJsonBtn.addEventListener('click', async () => {
-      const sess = session;
-      if (!sess) return;
-      saveJsonBtn.disabled = true;
-      try {
-        const folder = await openDestination();
-        const { blob, filename } = await buildExportJsonBlob(sess);
-        const where = await saveFile(folder, blob, filename);
-        logStatus(`Saved timestamp data JSON to ${where}.`, 'ok');
-      } catch (err) {
-        logStatus(`Save JSON failed: ${err.message}`, 'err');
-      } finally {
-        if (saveJsonBtn.isConnected) saveJsonBtn.disabled = false;
-      }
-    });
-
-    const saveBundleBtn = el('button', 'btn sm', 'Save PNG + JSON');
-    saveBundleBtn.type = 'button';
-    saveBundleBtn.title = 'Save both the PNG card and matching timestamp JSON sidecar in one click';
-    saveBundleBtn.addEventListener('click', async () => {
-      const sess = session;
-      if (!sess) return;
-      saveBundleBtn.disabled = true;
-      try {
-        const folder = await openDestination();
-        const pngName = getFilename();
-        const jsonName = pngName.replace(/\.png$/i, '_data.json');
-        const canvas = await renderActiveCard();
-        const pngBlob = await canvasToBlob(canvas, 'image/png', 1);
-        const { blob: jsonBlob } = await buildExportJsonBlob(sess);
-        const w1 = await saveFile(folder, pngBlob, pngName);
-        await saveFile(folder, jsonBlob, jsonName);
-        logStatus(`Saved PNG + timestamp JSON to ${w1}.`, 'ok');
-        showDrawerToast('Saved PNG + JSON bundle.', 'info');
-      } catch (err) {
-        logStatus(`Save bundle failed: ${err.message}`, 'err');
-      } finally {
-        if (saveBundleBtn.isConnected) saveBundleBtn.disabled = false;
-      }
-    });
-
-    actRow.appendChild(copyBtn);
-    actRow.appendChild(dlBtn);
-    actRow.appendChild(copyTxtBtn);
-    actRow.appendChild(saveJsonBtn);
-    actRow.appendChild(saveBundleBtn);
-    ctrl.appendChild(actRow);
-    ctrl.appendChild(renderFolderRow(token));
-    ctrlCol.appendChild(ctrl);
-    ctrlCol.appendChild(renderEnhanceCard());
-
-    // Live preview (uses exact same renderer)
-    const prevCard = el('div', 'card');
-    prevCard.appendChild(el('strong', '', 'Preview'));
-    const statusTxt = el('div', 'muted', 'Rendering…');
-    prevCard.appendChild(statusTxt);
-    const previewActions = el('div', 'row');
-    previewActions.style.marginTop = '6px';
-    for (const [label, cls, targetBtn] of [
-      ['Copy PNG', 'btn sm primary', copyBtn],
-      ['Save PNG', 'btn sm', dlBtn],
-      ['Copy Text', 'btn sm', copyTxtBtn],
-    ]) {
-      const mirror = el('button', cls, label);
-      mirror.type = 'button';
-      mirror.addEventListener('click', () => targetBtn.click());
-      previewActions.appendChild(mirror);
-    }
-    const prevWrap = el('div', 'preview-sticky');
-    prevWrap.append(prevCard, previewActions);
-    previewCol.appendChild(prevWrap);
-
-    let prevSeq = 0;
-    const refreshPreview = () => {
-      const seq = ++prevSeq;
-      renderActiveCard({ preview: true })
-        .then((canvas) => {
-          if (token !== renderToken || seq !== prevSeq) return;
-          canvas.className = `preview-canvas ${settings.cardLayout === 'frames' ? 'is-tall' : ''}`;
-          clearChildren(prevCard);
-          prevCard.appendChild(el('strong', '', `Preview (${canvas.width * (isSharp ? 2 : 1)}×${canvas.height * (isSharp ? 2 : 1)})`));
-          prevCard.appendChild(canvas);
-        })
-        .catch((err) => {
-          if (token !== renderToken || seq !== prevSeq) return;
-          clearChildren(prevCard);
-          prevCard.appendChild(el('strong', '', 'Preview'));
-          prevCard.appendChild(el('div', 'muted', `Preview failed: ${err.message}`));
-          logStatus(`Preview failed: ${err.message}`, 'err');
-        });
-    };
-    refreshPreview();
+    return card;
   }
 
   // =========================================================================
@@ -12007,7 +12866,7 @@
     libCard.appendChild(head);
 
     const statusBar = el('div', 'row');
-    for (const [id, label] of [['all', 'All'], ['library', 'Unused'], ['member', 'In session'], ['staging', 'In staging']]) {
+    for (const [id, label] of [['all', 'All'], ['library', 'Unused'], ['member', 'On a stage'], ['staging', 'Unsorted']]) {
       const sb = el('button', `btn sm ${libraryStatusFilter === id ? 'active' : ''}`, label);
       sb.type = 'button';
       sb.addEventListener('click', () => {
@@ -12051,7 +12910,7 @@
     const bulkDelBtn = el('button', 'btn sm danger', 'Delete unused');
     bulkDelBtn.type = 'button';
     bulkDelBtn.disabled = true;
-    bulkDelBtn.title = 'Delete unlinked Library pictures (keeps photos currently used in sessions or staging)';
+    bulkDelBtn.title = 'Delete the pictures no stage uses';
     actRow.append(zipBtn, delVideoSel, bulkDelBtn);
     libCard.appendChild(renderFolderRow(token));
     libCard.appendChild(actRow);
@@ -12094,7 +12953,7 @@
           return;
         }
         if (unlinked.length === 0) {
-          infoSlot.appendChild(el('div', 'muted', `All ${rows.length} capture${rows.length === 1 ? ' is' : 's are'} still used by saved sessions or staging. Remove them there (or delete the session in History) to unlock deleting them here.`));
+          infoSlot.appendChild(el('div', 'muted', `All ${rows.length} capture${rows.length === 1 ? ' is' : 's are'} still used by a stage. Delete the stage to unlock deleting them here.`));
         }
         if (filteredRows.length === 0) {
           infoSlot.appendChild(el('div', 'muted', 'No captures match this filter.'));
@@ -12177,7 +13036,7 @@
         bulkDelBtn.textContent = label;
         bulkDelBtn.disabled = targetIds.length === 0;
         bulkDelBtn.title = usedCount > 0
-          ? `Deletes ${targetIds.length} unlinked picture${targetIds.length === 1 ? '' : 's'} (${usedCount} still in use by sessions/staging)`
+          ? `Deletes ${targetIds.length} unlinked picture${targetIds.length === 1 ? '' : 's'} (${usedCount} still used by stages)`
           : `Deletes ${targetIds.length} unlinked picture${targetIds.length === 1 ? '' : 's'}`;
       };
 
@@ -12243,7 +13102,7 @@
     const titleText = (d.member || (d.place === 'staging' ? 'In staging' : 'Unassigned')) + (d.favorite ? ' ♥' : '');
     const title = el('div', '', titleText);
     item.appendChild(title);
-    const placeLabel = d.place === 'member' ? 'In session' : d.place === 'staging' ? 'In staging' : 'Unused';
+    const placeLabel = { member: 'On a stage', group: 'Group picture', skip: 'Skipped', staging: 'Unsorted' }[d.place] || 'Unused';
     const sub = el('div', 'muted', [d.group, d.song, outfitLabel({ videoId: d.sessionId, meta: d }), formatTime(d.time), placeLabel].filter(Boolean).join(' · '));
     sub.title = d.videoTitle || d.videoId;
     item.appendChild(sub);
@@ -12269,14 +13128,14 @@
     } else if (d.place !== 'library' && d.videoId) {
       const openSessBtn = el('button', 'btn sm', 'Open');
       openSessBtn.type = 'button';
-      openSessBtn.title = 'Open the session using this picture';
+      openSessBtn.title = 'Open the stage with this picture';
       openSessBtn.addEventListener('click', () => openSavedSession(d.sessionId));
       acts.appendChild(openSessBtn);
     }
     const del = el('button', 'btn sm danger', '×');
     del.type = 'button';
     del.disabled = d.place !== 'library';
-    del.title = del.disabled ? 'In use by a session. Remove it there first.' : 'Delete this capture for good';
+    del.title = del.disabled ? 'Used by a stage' : 'Delete this capture for good';
     del.addEventListener('click', () => {
       armInlineConfirm(`del-cap-${d.id}`, del, 'Delete?', async () => {
         try {
@@ -12518,6 +13377,7 @@
         if (!cur.originalFrameId && cur.frameId) {
           cur.originalFrameId = cur.frameId;
         }
+        session.stars = session.stars.map((id) => (id === cur.frameId ? newFrameId : id));
         cur.frameId = newFrameId;
         applied++;
       } catch (err) {
@@ -12541,6 +13401,7 @@
     if (revertible.length === 0) return;
     pushUndo('revert enhanced photos', session);
     for (const m of revertible) {
+      session.stars = session.stars.map((id) => (id === m.frameId ? m.originalFrameId : id));
       m.frameId = m.originalFrameId;
       delete m.originalFrameId;
     }
@@ -12557,7 +13418,7 @@
       ? session.order.map((id) => session.members[id]).filter((m) => m && m.originalFrameId).length
       : 0;
     if (enhancePendingPreview || revertCount > 0) details.open = true;
-    details.appendChild(el('summary', '', 'Enhance Round-Trip (external app)'));
+    details.appendChild(el('summary', '', 'Enhance in another app'));
     const body = el('div', 'kfr-details-body');
     body.appendChild(
       el(
@@ -12744,31 +13605,8 @@
   }
 
   // =========================================================================
-  // App only: saved sessions, stats and comparisons
+  // App only: changing saved stages, stats and comparisons
   // =========================================================================
-  const SESSION_PAGE = 30;
-  const sessionQuery = { text: '', group: '', member: '', tag: '', minScore: '', favorite: '' };
-  let sessionLimit = SESSION_PAGE;
-
-  async function openSavedSession(videoId) {
-    activeTab = 'session';
-    // Reloading the open session would throw away its Undo history
-    if (session && session.videoId === videoId) {
-      renderActiveTab();
-      return;
-    }
-    await loadVideoSession(videoId);
-    // The bar offers a way back to the video that is playing
-    if (pageVideoId && pageVideoId !== videoOf(videoId)) {
-      try {
-        pageHasSaved = await hasSavedSession(pageVideoId);
-      } catch (_) {
-        // Starting a session reports storage problems
-      }
-      renderPageBar();
-    }
-  }
-
   async function togglePinned(videoId) {
     if (session && session.videoId === videoId) {
       pushUndo(session.pinned ? 'unpin' : 'pin', session);
@@ -12781,7 +13619,7 @@
       const stored = await SessionStore.getSession(videoId);
       if (!stored) return;
       const res = await SessionStore.saveSessionWithRevision({ ...stored, pinned: !stored.pinned }, stored.revision, false);
-      if (res && res.conflict) logStatus('Another tab changed that session. Try again.', 'warn');
+      if (res && res.conflict) logStatus('Another window changed that stage. Try again.', 'warn');
     } catch (err) {
       logStatus(`Could not update pin: ${err.message}`, 'err');
     }
@@ -12795,7 +13633,7 @@
     const ownIds = allIds.filter((id) => !unrelated.has(id));
     const keptIds = ownIds.filter((id) => settings.keepAllCaptures || isKeptFrameId(id));
     const removeIds = ownIds.filter((id) => !keptIds.includes(id));
-    // Kept images stay in the Library, so copy the session's details onto them first
+    // Kept images stay in All pictures, so copy the session's details onto them first
     const roster = getRosterById(stored.groupId);
     for (const id of keptIds) {
       const frame = await SessionStore.getFrame(id);
@@ -12807,7 +13645,7 @@
     await SessionStore.deleteSession(s.videoId);
     await SessionStore.deleteFrames(removeIds);
     revokeThumbIds(removeIds);
-    if (keptIds.length > 0) logStatus(`Session deleted. ${keptIds.length} image(s) kept in the Library.`, 'info');
+    if (keptIds.length > 0) logStatus(`Stage deleted. ${plural(keptIds.length, 'picture')} kept in All pictures.`, 'info');
     const isActive = s.videoId === activeVideoId;
     await cleanUpStorage(isActive ? '' : activeVideoId, isActive ? undefined : collectUndoFrameIds());
     if (isActive) await loadVideoSession(pageVideoId, { skipFlush: true, latest: true });
@@ -12817,178 +13655,11 @@
     }
   }
 
-  function renderSessionItem({ session: s, matched }, token) {
-    const item = el('div', 'card session-item');
-    const roster = getRosterById(s.groupId);
-    const meta = s.meta || {};
-    const title = [[roster ? roster.name : '', meta.song].filter(Boolean).join(' · ') || meta.videoTitle || videoOf(s.videoId), outfitLabel(s)].filter(Boolean).join(' · ');
-    const head = el('div', 'row-between');
-    head.appendChild(el('strong', '', title));
-    head.appendChild(el('span', 'muted', [s.pinned ? '📌 Pinned' : '', s.status === 'finalized' ? '✓ Finalized' : ''].filter(Boolean).join(' ')));
-    item.appendChild(head);
-
-    const members = s.order.map((id) => s.members[id]).filter(Boolean);
-    const { average, mvpNames } = computeSessionRatings(members);
-    const line = [meta.date, meta.show, average === null ? 'Not rated' : `Avg ${average.toFixed(1)} · MVP ${mvpNames.join(', ')}`];
-    item.appendChild(el('div', 'muted', line.filter(Boolean).join(' · ')));
-
-    // With a member, tag or score filter, show who matched
-    const shown = (matched.length ? matched : members).filter((m) => m.frameId || matched.length).slice(0, 8);
-    if (shown.length) {
-      const strip = el('div', 'row');
-      for (const m of shown) {
-        const tile = el('div', 'session-thumb');
-        if (m.frameId) {
-          const img = document.createElement('img');
-          img.alt = m.name;
-          getThumbUrl(m.frameId).then((url) => {
-            if (token === renderToken && url) img.src = url;
-          }).catch(() => {});
-          tile.appendChild(img);
-        }
-        const score = m.score === null ? '' : ` ${formatRatingDisplay(m.score, settings.ratingMode)}`;
-        tile.appendChild(el('div', 'muted', `${m.name}${score}${m.favorite ? ' ♥' : ''}`));
-        strip.appendChild(tile);
-      }
-      item.appendChild(strip);
-    }
-
-    const acts = el('div', 'row');
-    const open = el('button', 'btn sm primary', s.videoId === activeVideoId ? 'Go to' : 'Open');
-    open.type = 'button';
-    open.addEventListener('click', () => openSavedSession(s.videoId));
-    const watch = document.createElement('a');
-    watch.className = 'btn sm';
-    watch.textContent = 'Video ↗';
-    watch.href = watchUrl(s.videoId);
-    watch.target = '_blank';
-    watch.rel = 'noopener';
-    watch.style.textDecoration = 'none';
-    const pin = el('button', `btn sm ${s.pinned ? 'gold' : ''}`, s.pinned ? 'Unpin' : 'Pin');
-    pin.type = 'button';
-    pin.addEventListener('click', () => togglePinned(s.videoId));
-    const del = el('button', 'btn sm danger', 'Delete');
-    del.type = 'button';
-    del.addEventListener('click', () => {
-      armInlineConfirm(`del-sess-${s.videoId}`, del, 'Confirm delete?', () => {
-        deleteSavedSession(s).catch((err) => logStatus(`Delete failed: ${err.message}`, 'err'));
-      });
-    });
-    acts.append(open, watch, pin, del);
-    item.appendChild(acts);
-    return item;
-  }
-
-  let historySubTab = 'sessions'; // 'sessions' | 'stats' | 'compare'
   let statsGroupFilter = '';
   let statsEraFilter = '';
   let statsSelectedMember = '';
   let compareIds = [];
   let compareMemberFilter = '';
-
-  function renderSessionsTab(token) {
-    const subBar = el('div', 'sub-tabs');
-    for (const [id, label] of [['sessions', 'Sessions'], ['stats', 'Stats'], ['compare', 'Compare']]) {
-      const b = el('button', `sub-tab ${historySubTab === id ? 'active' : ''}`, label);
-      b.type = 'button';
-      b.addEventListener('click', () => {
-        historySubTab = id;
-        renderActiveTab();
-      });
-      subBar.appendChild(b);
-    }
-    bodyEl.appendChild(subBar);
-
-    const groupNames = Object.fromEntries(rosters.map((r) => [r.id, r.name]));
-    const loadingCard = el('div', 'muted', 'Loading…');
-    bodyEl.appendChild(loadingCard);
-
-    SessionStore.listSessions().then((all) => {
-      if (token !== renderToken) return;
-      loadingCard.remove();
-      const rows = linkSessionNames(all.filter((s) => !isUntouchedSession(s)), rosters);
-      if (IN_APP && !rows.length) {
-        subBar.remove();
-        bodyEl.appendChild(renderWelcome());
-      } else if (historySubTab === 'stats') {
-        renderHistoryStats(rows, groupNames, token);
-      } else if (historySubTab === 'compare') {
-        renderHistoryCompare(rows, groupNames, token);
-      } else {
-        renderHistoryList(rows, groupNames, token);
-      }
-    }).catch((err) => {
-      if (token !== renderToken) return;
-      loadingCard.textContent = `Error: ${err.message}`;
-    });
-  }
-
-  function renderHistoryList(rows, groupNames, token) {
-    const filters = el('div', 'card');
-    const search = document.createElement('input');
-    search.type = 'text';
-    search.placeholder = 'Search song, show, date, member, note…';
-    search.setAttribute('aria-label', 'Search sessions');
-    search.value = sessionQuery.text;
-    filters.appendChild(search);
-    const grid = el('div', 'filter-grid');
-    filters.appendChild(grid);
-    const summary = el('div', 'muted', '');
-    filters.appendChild(summary);
-    bodyEl.appendChild(filters);
-    const list = el('div', 'sessions-grid');
-    bodyEl.appendChild(list);
-
-    const renderList = () => {
-      clearChildren(list);
-      const found = searchSessions(rows, sessionQuery, groupNames);
-      const limitNote = settings.keepAllCaptures || !settings.autoDeleteSessions ? '' : ` Only the last ${settings.maxSessions} are kept, plus pinned and finalized ones.`;
-      summary.textContent = `${found.length} of ${rows.length} sessions.${limitNote}`;
-      for (const row of found.slice(0, sessionLimit)) list.appendChild(renderSessionItem(row, token));
-      if (found.length > sessionLimit) {
-        const more = el('button', 'btn sm', `Show more (${found.length - sessionLimit} left)`);
-        more.type = 'button';
-        more.addEventListener('click', () => {
-          sessionLimit += SESSION_PAGE;
-          renderList();
-        });
-        list.appendChild(more);
-      }
-    };
-    const changed = () => {
-      sessionLimit = SESSION_PAGE;
-      renderList();
-    };
-    search.addEventListener('input', () => {
-      sessionQuery.text = search.value;
-      changed();
-    });
-
-    const addFilter = (key, label, options) => {
-      const lbl = el('label', 'field', label);
-      const select = document.createElement('select');
-      select.appendChild(new Option('Any', ''));
-      for (const [value, text] of options) select.appendChild(new Option(text, value));
-      if (sessionQuery[key] && !options.some(([value]) => value === sessionQuery[key])) sessionQuery[key] = '';
-      select.value = sessionQuery[key];
-      select.addEventListener('change', () => {
-        sessionQuery[key] = select.value;
-        changed();
-      });
-      lbl.appendChild(select);
-      grid.appendChild(lbl);
-    };
-
-    const members = rows.flatMap((s) => Object.values(s.members));
-    const sorted = (values) => [...new Set(values.filter(Boolean))].sort((a, b) => a.localeCompare(b));
-    const groups = sorted(rows.map((s) => s.groupId)).map((id) => [id, groupNames[id] || id]);
-    addFilter('group', 'Group', groups);
-    addFilter('member', 'Member', sorted(members.map((m) => m.name)).map((n) => [n, n]));
-    addFilter('tag', 'Tag', sorted(members.flatMap((m) => m.tags || [])).map((t) => [t, t]));
-    addFilter('minScore', 'Score at least', [9.5, 9, 8.5, 8, 7, 6].map((n) => [String(n), String(n)]));
-    addFilter('favorite', 'Favorites', [['yes', 'Only favorites']]);
-    renderList();
-  }
 
   function makeEmptyState(message, btnLabel, onClick) {
     const card = el('div', 'card empty-state');
@@ -13004,8 +13675,8 @@
 
   function renderHistoryStats(rows, groupNames, token) {
     if (rows.length === 0) {
-      bodyEl.appendChild(makeEmptyState('Rate a few outfits on the Session tab to unlock member analytics.', 'Go to Session', () => {
-        activeTab = 'session';
+      bodyEl.appendChild(makeEmptyState('Rate a few outfits first. Averages and rankings show up here.', 'Go to Stages', () => {
+        activeTab = 'home';
         renderActiveTab();
       }));
       return;
@@ -13092,7 +13763,7 @@
     bodyEl.appendChild(filterCard);
     const kpiGrid = el('div', 'kpi-grid');
     const kpis = [
-      [String(stats.sessionCount), 'Sessions'],
+      [String(stats.sessionCount), 'Stages'],
       [String(stats.ratedCount), 'Rated Fits'],
       [stats.overallAvg !== null ? stats.overallAvg.toFixed(1) : '—', 'Overall Avg'],
       [stats.topTags[0] ? stats.topTags[0].tag : '—', 'Top Tag'],
@@ -13257,10 +13928,22 @@
     bodyEl.appendChild(lbCard);
   }
 
+  // Swaps a thumbnail for the full picture once that has loaded
+  async function sharpen(img, frameId) {
+    const frame = await SessionStore.getFrame(frameId);
+    if (!frame || !(frame.blob instanceof Blob) || !img.isConnected) return;
+    const url = makeObjectUrl(frame.blob);
+    const full = new Image();
+    full.src = url;
+    await full.decode().catch(() => {});
+    img.addEventListener('load', () => revokeObjectUrl(url), { once: true });
+    img.src = url;
+  }
+
   function renderHistoryCompare(rows, groupNames, token) {
     if (rows.length < 2) {
-      bodyEl.appendChild(makeEmptyState('Save at least 2 sessions to compare outfits side by side.', 'Go to Session', () => {
-        activeTab = 'session';
+      bodyEl.appendChild(makeEmptyState('With two stages or more, you can compare the outfits side by side here.', 'Go to Stages', () => {
+        activeTab = 'home';
         renderActiveTab();
       }));
       return;
@@ -13274,7 +13957,7 @@
     }
 
     const pickCard = el('div', 'card');
-    pickCard.appendChild(el('strong', '', 'Pick 2–3 sessions to compare'));
+    pickCard.appendChild(el('strong', '', 'Pick 2 or 3 stages to compare'));
     const picker = el('div', 'cmp-picker');
     const byId = new Map(rows.map((s) => [s.videoId, s]));
     for (const s of rows) {
@@ -13335,7 +14018,7 @@
     });
     const latestTwoBtn = el('button', 'btn sm', 'Latest 2');
     latestTwoBtn.type = 'button';
-    latestTwoBtn.title = 'Compare the 2 most recently updated sessions';
+    latestTwoBtn.title = 'Compare the 2 most recently changed stages';
     latestTwoBtn.addEventListener('click', () => {
       const sorted = [...rows].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
       // Reverse to oldest -> newest so score deltas and Biggest shift point forward in time
@@ -13369,7 +14052,7 @@
     if (lastSame && rows.some((r) => r.videoId === session.videoId)) {
       const vsLastBtn = el('button', 'btn sm', 'vs Last');
       vsLastBtn.type = 'button';
-      vsLastBtn.title = 'Compare current session with the previous saved stage of this group';
+      vsLastBtn.title = 'Compare the open stage with the previous saved stage of this group';
       vsLastBtn.addEventListener('click', () => {
         compareIds = [lastSame.videoId, session.videoId];
         renderActiveTab();
@@ -13422,7 +14105,7 @@
     for (const row of alignCompareRows(selected, compareMemberFilter)) {
       row.forEach((m, colIdx) => {
         if (!m) {
-          grid.appendChild(el('div', 'cmp-tile cmp-empty', 'Not in this session'));
+          grid.appendChild(el('div', 'cmp-tile cmp-empty', 'Not in this stage'));
           return;
         }
         const tile = el('div', 'cmp-tile');
@@ -13433,6 +14116,7 @@
           getThumbUrl(m.frameId).then((url) => {
             if (token !== renderToken || !url) return;
             img.src = url;
+            sharpen(img, m.frameId);
           }).catch(() => {});
           tile.appendChild(img);
         } else {
@@ -13565,8 +14249,8 @@
     const canvas = document.createElement('canvas');
     const btn = elWith('button', `cap-photo ${className}`, canvas);
     btn.type = 'button';
-    btn.title = 'Open this session';
-    btn.setAttribute('aria-label', `${[fit.name, fit.song, fit.show].filter(Boolean).join(', ')}. Open this session`);
+    btn.title = 'Open this stage';
+    btn.setAttribute('aria-label', `${[fit.name, fit.song, fit.show].filter(Boolean).join(', ')}. Open this stage`);
     btn.addEventListener('click', () => openSavedSession(fit.id));
     capturePhotos.add(canvas, fit);
     return btn;
@@ -13647,12 +14331,27 @@
   function capEmpty(text) {
     const b = el('button', 'cap-btn active');
     b.type = 'button';
-    b.appendChild(el('span', '', 'Go to History'));
+    b.appendChild(el('span', '', 'Go to Stages'));
     b.addEventListener('click', () => {
-      activeTab = 'sessions';
+      activeTab = 'home';
       renderActiveTab();
     });
     return elWith('div', 'cap-empty', el('p', '', text), b);
+  }
+
+  function heartShape() {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 100 100');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', 'M50 90C16 66 5 50 5 32C5 17 16 8 28 8C38 8 46 13 50 22C54 13 62 8 72 8C84 8 95 17 95 32C95 50 84 66 50 90Z');
+    path.setAttribute('fill', '#e83e79');
+    path.setAttribute('stroke', '#ffffff');
+    path.setAttribute('stroke-width', '7');
+    path.setAttribute('stroke-linejoin', 'round');
+    path.setAttribute('paint-order', 'stroke');
+    svg.appendChild(path);
+    return svg;
   }
 
   // A card with a white or foil edge and the score in a heart
@@ -13963,7 +14662,9 @@
   // =========================================================================
   const SENDER_ORIGIN = 'https://www.youtube.com';
   const GM_KEY_SETTINGS_ARRIVED = 'kfr_settings_arrived_v1';
-  const appChannel = new BroadcastChannel('fit-rater-app');
+  // A test copy lives beside the app and shares its storage, so it only listens to what the app got
+  const IS_TEST_COPY = location.pathname.includes('/next/');
+  const appChannel = new BroadcastChannel(IS_TEST_COPY ? 'fit-rater-app-test' : 'fit-rater-app');
   const appWindowId = genId('w');
   let arrival = null; // A session that came in while another one was open: { id, title }
   let relaying = false; // True when another app window was open first, and this one only passes messages on
@@ -14000,16 +14701,16 @@
     if (session && session.videoId === incoming.videoId) {
       adoptSession(mergeSession(session, incoming));
       // Undo steps get the new photos too, so undoing doesn't take them away
-      for (const step of undoStack) step.snapshot = JSON.stringify(mergeSession(JSON.parse(step.snapshot), incoming));
+      for (const step of [...undoStack, ...redoStack]) step.snapshot = JSON.stringify(mergeSession(JSON.parse(step.snapshot), incoming));
       dirtySave = true;
       const res = await saveSessionNow(false);
-      if (!res.ok) throw new Error('The open session could not be saved.');
+      if (!res.ok) throw new Error('The open stage could not be saved.');
       return;
     }
     const stored = await SessionStore.getSession(incoming.videoId);
     const merged = mergeSession(stored, incoming);
     const res = await SessionStore.saveSessionWithRevision(merged, stored ? stored.revision : 0, false);
-    if (res.conflict) throw new Error('A session changed while it was being saved. Try again.');
+    if (res.conflict) throw new Error('A stage changed while it was being saved. Try again.');
   }
 
   function acceptSettings(incoming) {
@@ -14058,9 +14759,9 @@
     return storeEverything({ ...backup, sessions: backup.sessions || [], photos }, (p) => dataUrlToBlobSync(p.dataUrl));
   }
 
-  // Shows what arrived without interrupting typing, cropping or rating
+  // Shows what arrived without interrupting typing or dragging
   function showArrivals(sessions) {
-    if (sessions.length === 1 && !session && activeTab === 'sessions') {
+    if (sessions.length === 1 && !session && activeTab === 'home') {
       openSavedSession(sessions[0].videoId);
       return;
     }
@@ -14071,7 +14772,7 @@
   }
 
   function refreshView() {
-    if (isTypingInDrawer() || cropMemberId || isRating()) renderPageBar();
+    if (isTypingInDrawer() || dragging || findEl.open || helpEl.open) renderPageBar();
     else renderActiveTab();
   }
 
@@ -14096,7 +14797,7 @@
         const res = await inTurn(async () => (/\.json$/i.test(file.name)
           ? storeOldBackup(await file.text())
           : storePackage(new Uint8Array(await file.arrayBuffer()))));
-        logStatus(`Added ${plural(res.sessions.length, 'session')} and ${plural(res.photoCount, 'photo')} from ${file.name}.`, 'ok');
+        logStatus(`Added ${plural(res.sessions.length, 'stage')} and ${plural(res.photoCount, 'picture')} from ${file.name}.`, 'ok');
         showArrivals(res.sessions);
         done++;
       } catch (err) {
@@ -14156,11 +14857,23 @@
       relayed.get(data.reply.id)(data.reply);
       relayed.delete(data.reply.id);
     }
-    if (data.type === 'changed') {
-      rosters = RosterStore.getRosters();
-      refreshView();
-    }
+    if (data.type === 'changed') somethingArrived();
   });
+
+  function somethingArrived() {
+    rosters = RosterStore.getRosters();
+    refreshView();
+  }
+
+  if (IS_TEST_COPY) {
+    const liveChannel = new BroadcastChannel('fit-rater-app');
+    liveChannel.addEventListener('message', async ({ data }) => {
+      if (data.type !== 'changed') return;
+      const stored = session && !dirtySave && await SessionStore.getSession(session.videoId);
+      if (stored && session && stored.videoId === session.videoId && stored.revision > session.revision) await loadVideoSession(session.videoId, { skipFlush: true });
+      somethingArrived();
+    });
+  }
 
   // --- Files, storage and backup ---
   function askToKeepStorage() {
@@ -14178,8 +14891,8 @@
 
   function renderWelcome() {
     const card = makeCard(
-      'Bring in your photos',
-      el('div', '', 'In YouTube, open the rater and press “Send to app” in the Session tab, or “Move everything to the app” in Settings.'),
+      'Bring in your pictures',
+      el('div', '', 'In YouTube, open the rater and press “Send to app”. Your pictures show up here, ready to sort.'),
       el('div', 'muted', 'You can also open a saved package or an older backup file here, or drop it anywhere on this page.')
     );
     const btn = el('button', 'btn sm primary', 'Open files');
@@ -14272,19 +14985,15 @@
     // Photos removed from a session stay in the Library until they're deleted there
     if (GM_getValue(GM_KEY_SETTINGS, null) === null) patchSettings({ keepAllCaptures: true });
 
-    document.title = 'Fit Rater';
-    brand.firstChild.textContent = 'Fit Rater';
+    document.title = IS_TEST_COPY ? 'Fit Rater (test)' : 'Fit Rater';
     host.style.inset = '0';
     pillBtn.remove();
     for (const btn of [wideBtn, maxBtn, popoutBtn, closeBtn]) btn.remove();
-    const openBtn = el('button', 'btn sm', 'Open files');
-    openBtn.type = 'button';
-    openBtn.addEventListener('click', pickFiles);
-    topActions.appendChild(openBtn);
+    buildFrame();
     drawer.classList.remove('hidden');
     drawer.classList.add('in-popout');
     drawerOpen = true;
-    activeTab = 'sessions';
+    activeTab = 'home';
     renderActiveTab();
 
     addListener(pageBarBtn, 'click', () => {
@@ -14371,6 +15080,7 @@
 
   // --- Fullscreen Handling ---
   function onFullscreenChange() {
+    if (IN_APP) return;
     host.style.display = document.fullscreenElement ? 'none' : '';
     if (!document.fullscreenElement) schedulePillPosition();
   }
@@ -14400,6 +15110,10 @@
   }
 
   function handleGlobalKeydown(event) {
+    if (IN_APP) {
+      handleAppKeys(event);
+      return;
+    }
     if (activeHotkeyRecord || isTypingTarget(event)) return;
     // Frame steps repeat while the key is held; nothing else does
     for (const [name, direction] of [['stepBack', -1], ['stepForward', 1]]) {
@@ -14410,15 +15124,13 @@
       return;
     }
     if (event.repeat) return;
-    if (IN_APP && handleAppKeys(event)) return;
     if (handlePickKeys(event)) return;
     if (event.code === 'Escape' && drawerOpen) {
       // Yield Escape to higher-z-index modals (e.g. GatKam Control Center)
       if (!isPopoutOpen() && document.querySelector('#gatkam-menu.gatkam-menu-open')) return;
       event.preventDefault();
       event.stopPropagation();
-      if (IN_APP) closeTopAppView();
-      else toggleDrawer(false);
+      toggleDrawer(false);
       return;
     }
 
