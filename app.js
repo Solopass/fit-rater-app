@@ -5,7 +5,7 @@
   // =========================================================================
   // 1. Config & Seed Data (Pure)
   // =========================================================================
-  const SCRIPT_VERSION = '4.0.0'; // Shown in the panel; keep in step with @version
+  const SCRIPT_VERSION = '4.1.0'; // Shown in the panel; keep in step with @version
   const IN_APP = true; // The Fit Rater app is built from this file, with this set to true
   const SCHEMA_VERSION = 1;
   const DB_NAME = 'kpop-fit-rater';
@@ -1312,7 +1312,12 @@
   });
 
   // The part of a setup that belongs to the card. Export presets save and apply only these.
-  const CARD_SETUP_KEYS = ['cardLayout', 'cardAspect', 'cardStory', 'cardGroup', 'cardEach', 'cardArrange', 'cardPictures', 'cardTheme', 'photoSize', 'lookColors', 'customThemeBg', 'customThemeAccent', 'cardColumns', 'cardAccentFrame', 'cardWatermark', 'showVideoUrlOnCard', 'showRankStrip', 'showAverage', 'showMvp', 'showScores', 'showNotesOnCard', 'includeMissing'];
+  const CARD_SETUP_KEYS = ['cardLayout', 'cardAspect', 'cardStory', 'cardGroup', 'cardEach', 'cardArrange', 'cardPictures', 'cardTheme', 'photoSize', 'lookColors', 'customThemeBg', 'customThemeAccent', 'cardColumns', 'cardAccentFrame', 'cardWatermark', 'showVideoUrlOnCard', 'showRankStrip', 'showAverage', 'showMvp', 'showScores', 'showNotesOnCard', 'includeMissing', 'cardGap', 'cardRound', 'cardShare', 'cardBack', 'cardInk', 'cardMark'];
+  // Undo on the Card page also covers these
+  const CARD_UNDO_KEYS = [...CARD_SETUP_KEYS, 'ratingMode', 'cardFooter', 'cardEraBadge', 'handle'];
+  // Smallest and largest: space between members, round corners, percent for the main picture (0 is the usual)
+  const CARD_NUMBERS = { cardGap: [0, 60], cardRound: [0, 80], cardShare: [0, 85] };
+  const CARD_COLORS = ['cardBack', 'cardInk', 'cardMark']; // '' is the look's own color
   SETUP_KEYS.push(...CARD_SETUP_KEYS);
 
   Object.assign(DEFAULT_SETTINGS, {
@@ -1332,6 +1337,12 @@
     showRankStrip: false,
     cardAccentFrame: 'none',
     cardWatermark: false,
+    cardGap: 0,
+    cardRound: 0,
+    cardShare: 0,
+    cardBack: '',
+    cardInk: '',
+    cardMark: '',
     showVideoUrlOnCard: false,
     cardLayout: 'grid',
     customThemeBg: '#0f0f14',
@@ -1346,6 +1357,8 @@
     if (key === 'cardLayout') return CARD_LAYOUTS.some(([v]) => v === value);
     if (key === 'cardAccentFrame') return Boolean(value) && normalizeAccentFrame(value) === value;
     if (key === 'customThemeBg' || key === 'customThemeAccent') return Boolean(value) && normalizeHexColor(value, '') === value;
+    if (CARD_NUMBERS[key]) return Number.isFinite(value) && value === clamp(value, ...CARD_NUMBERS[key]);
+    if (CARD_COLORS.includes(key)) return value === '' || normalizeHexColor(value, '') === value;
     return typeof value === 'boolean';
   }
 
@@ -1361,6 +1374,7 @@
     out.cardEraBadge = normalizeEraBadge(out.cardEraBadge);
     out.cardAccentFrame = normalizeAccentFrame(out.cardAccentFrame);
     out.cardLayout = CARD_LAYOUTS.some(([v]) => v === out.cardLayout) ? out.cardLayout : 'grid';
+    for (const key of [...Object.keys(CARD_NUMBERS), ...CARD_COLORS]) if (!isCardValue(key, out[key])) out[key] = DEFAULT_SETTINGS[key];
     out.customThemeBg = normalizeHexColor(out.customThemeBg, '#0f0f14');
     out.customThemeAccent = normalizeHexColor(out.customThemeAccent, '#8b5cf6');
   }
@@ -1896,11 +1910,14 @@
 
   const TIER_TILE = { w: 248, h: 310 };
 
-  // These rank by score. The others keep the session's order.
+  // These rank by score unless the card has its own order. The others keep the session's order.
   const RANKED_LAYOUTS = ['photocard', 'musicshow', 'solo'];
 
   function lookOrder(settings, members) {
-    return !RANKED_LAYOUTS.includes(settings.cardLayout) ? members.map((member) => ({ member, place: 0 })) : rankMembers(members, settings.showScores);
+    if (!RANKED_LAYOUTS.includes(settings.cardLayout)) return members.map((member) => ({ member, place: 0 }));
+    const ranked = rankMembers(members, settings.showScores);
+    if (!settings.edits || !settings.edits.order.length) return ranked;
+    return members.map((member) => ranked.find((x) => x.member === member));
   }
 
   // Puts the listed ids in their new order. Ids that aren't listed keep their place.
@@ -2722,7 +2739,7 @@
       const next = m && !m.frameId && s.sorted.find((x) => x.to === id);
       if (next) setMainPicture(s, id, next.frameId);
     }
-    return s;
+    return tidyCardEdits(s);
   }
 
   // Every picture with its place: '' for unsorted, a pile, or a member's id. In the order of the video.
@@ -2848,7 +2865,8 @@
   }
 
   // Splits a box on a card between one member's pictures. The first one is the biggest.
-  function splitPictures(arrange, count, box, gap) {
+  // `share` is how much of it that one gets, for 'main' and 'film'.
+  function splitPictures(arrange, count, box, gap, share = arrange === 'film' ? 0.7 : 2 / 3) {
     const n = Math.max(1, count);
     const across = (list, area) => {
       const w = (area.w - gap * (list - 1)) / list;
@@ -2856,21 +2874,21 @@
     };
     if (n === 1 || arrange === 'one') return [{ ...box }];
     if (arrange === 'main') {
-      const w = (box.w - gap) * (2 / 3);
+      const w = (box.w - gap) * share;
       const h = (box.h - gap * (n - 2)) / (n - 1);
       const small = Array.from({ length: n - 1 }, (_, i) => ({ x: box.x + w + gap, y: box.y + i * (h + gap), w: box.w - w - gap, h }));
       return [{ ...box, w }, ...small];
     }
     if (arrange === 'film') {
-      const h = (box.h - gap) * 0.7;
+      const h = (box.h - gap) * share;
       return [{ ...box, h }, ...across(n - 1, { x: box.x, y: box.y + h + gap, w: box.w, h: box.h - h - gap })];
     }
     return across(n, box);
   }
 
   // How much of a member's box the biggest picture gets, so layouts can pick a shape that suits it
-  function biggestPart(arrange, count) {
-    const [first] = splitPictures(arrange, count, { x: 0, y: 0, w: 1, h: 1 }, 0);
+  function biggestPart(arrange, count, share) {
+    const [first] = splitPictures(arrange, count, { x: 0, y: 0, w: 1, h: 1 }, 0, share);
     return { w: first.w, h: first.h };
   }
 
@@ -2924,6 +2942,148 @@
       .filter(({ p, far }) => far && p.burst === list[at].burst && p.to === list[at].to && moved(p.id))
       .sort((a, b) => a.far - b.far)[0];
     return near ? moved(near.p.id) : null;
+  }
+
+  // =========================================================================
+  // App only: what was changed by hand on a stage's card (Pure)
+  // build-app.js puts this file after pictures.js.
+  //
+  // `session.cardEdits` holds it. Places and sizes are shares of the card's width and height.
+  //   words   { title, group, show, date, video, 'name:id' }  text used on the card only
+  //   order   [memberId]                 this card's own order. Empty means the usual one
+  //   people  { memberId: { hide, count, arrange } }
+  //   fix     { frameId: { turn, flip, light, contrast, color } }
+  //   extras  [{ id, text or picture, x, y, w, h, size, font, color, back, turn }]  x and y are the middle
+  //   tiles   { cardKey: { memberId: { x, y, w, h, turn, z } } }      where a member's box was put
+  //   parts   { cardKey: { partKey: { x, y, size, turn, color, hide } } }  how far a text was moved
+  // The last two depend on the look and shape, so each has its own (see cardKeyOf).
+  // =========================================================================
+  const CARD_EDIT_PARTS = ['words', 'people', 'fix', 'tiles', 'parts'];
+  const NO_FIX = { turn: 0, flip: false, light: 1, contrast: 1, color: 1 };
+  const EXTRA_FONTS = [
+    ['plain', 'Plain'],
+    ['bold', 'Bold'],
+    ['serif', 'Serif'],
+    ['round', 'Round'],
+    ['pen', 'Pen'],
+  ];
+
+  function tidyCardEdits(s) {
+    const e = s.cardEdits && typeof s.cardEdits === 'object' ? s.cardEdits : {};
+    for (const key of CARD_EDIT_PARTS) if (!e[key] || typeof e[key] !== 'object') e[key] = {};
+    e.order = Array.isArray(e.order) ? e.order.filter((id) => s.members[id]) : [];
+    e.extras = Array.isArray(e.extras) ? e.extras.filter((x) => x && x.id && (typeof x.text === 'string' || typeof x.picture === 'string')) : [];
+    // A picture that was deleted or moved to another outfit leaves the card too
+    const here = new Set([...s.staging, ...(s.sorted || [])].map((x) => x.frameId).concat(Object.values(s.members).map((m) => m && m.frameId)));
+    e.extras = e.extras.filter((x) => !x.picture || here.has(x.picture));
+    for (const id of Object.keys(e.people)) if (!s.members[id]) delete e.people[id];
+    s.cardEdits = e;
+    return s;
+  }
+
+  // An enhanced picture takes over what the card knew about the one it came from
+  function tradePicture(s, from, to) {
+    const { fix, extras } = s.cardEdits;
+    s.stars = s.stars.map((id) => (id === from ? to : id));
+    if (fix[from]) fix[to] = fix[from];
+    for (const x of extras) if (x.picture === from) x.picture = to;
+  }
+
+  function isEachLayout(settings) {
+    return Boolean(settings.cardEach) || settings.cardLayout === 'solo';
+  }
+
+  // Cards with the same key place everything the same way
+  function cardKeyOf(settings) {
+    const { cardLayout } = settings;
+    if (cardLayout === 'tierlist' || cardLayout === 'frames') return cardLayout;
+    const shape = cardShape(settings);
+    const big = LOOK_LAYOUTS.includes(cardLayout) && usesBigPhotos(cardLayout, settings.photoSize === 'big', shape);
+    return [cardLayout, shape, big && 'big', isEachLayout(settings) && 'each'].filter(Boolean).join(' ');
+  }
+
+  // The session as its card shows it: own order, own words, and without the hidden members
+  function stageForCard(s) {
+    const { order, people, words } = s.cardEdits;
+    const ids = [...new Set([...order, ...s.order])].filter((id) => s.members[id] && !(people[id] && people[id].hide));
+    const members = Object.fromEntries(ids.map((id) => [id, { ...s.members[id], name: words[`name:${id}`] ?? s.members[id].name }]));
+    const meta = { ...s.meta };
+    for (const [word, key] of [['title', 'song'], ['show', 'show'], ['date', 'date'], ['video', 'videoTitle']]) if (word in words) meta[key] = words[word];
+    return { ...s, order: ids, members, meta };
+  }
+
+  // How a member's pictures share the box: their own way, or the way everybody does
+  function howFor(settings, place) {
+    const own = (settings.edits && settings.edits.people[place]) || {};
+    const arrange = own.arrange || settings.cardArrange;
+    const count = place === GROUP_PILE || arrange === 'one' ? 1 : own.count || settings.cardPictures;
+    return { arrange, count };
+  }
+
+  function tradePlaces(order, a, b) {
+    return order.map((id) => (id === a ? b : id === b ? a : id));
+  }
+
+  // Applies the gap and the places chosen by hand to the boxes a layout came up with
+  function placeTiles(tiles, ids, settings, width, height) {
+    const gap = (settings.cardGap || 0) / 2;
+    const own = (settings.edits && settings.edits.tiles[cardKeyOf(settings)]) || {};
+    return tiles.map((t, i) => {
+      const put = own[ids[i]];
+      if (put) return { ...t, x: put.x * width, y: put.y * height, w: Math.max(8, put.w * width), h: Math.max(8, put.h * height) };
+      return gap ? { ...t, x: t.x + gap, y: t.y + gap, w: Math.max(8, t.w - gap * 2), h: Math.max(8, t.h - gap * 2) } : t;
+    });
+  }
+
+  // Moves a box so its nearest edge or middle lines up with one of `lines` ({ x: [], y: [] }).
+  // Returns the move and the lines it met. `reach` is how near counts, per direction.
+  function snapBox(box, lines, reach) {
+    const nearest = (points, targets, max) => {
+      let best = null;
+      for (const p of points) {
+        for (const t of targets) {
+          const by = t - p;
+          if (Math.abs(by) <= max && (!best || Math.abs(by) < Math.abs(best.by) - 1e-9)) best = { by, at: t };
+        }
+      }
+      return best;
+    };
+    const x = nearest([box.x, box.x + box.w / 2, box.x + box.w], lines.x, reach.x);
+    const y = nearest([box.y, box.y + box.h / 2, box.y + box.h], lines.y, reach.y);
+    return { dx: x ? x.by : 0, dy: y ? y.by : 0, x: x ? x.at : null, y: y ? y.at : null };
+  }
+
+  // Drags a side or corner of a box. `side` is any of n, s, e, w together, like 'ne'.
+  // With `keep`, a corner keeps the shape of the box.
+  function resizeBox(box, side, dx, dy, { keep = false, min = 0.03 } = {}) {
+    let { x, y, w, h } = box;
+    if (side.includes('e')) w = Math.max(min, w + dx);
+    if (side.includes('w')) w = Math.max(min, w - dx);
+    if (side.includes('s')) h = Math.max(min, h + dy);
+    if (side.includes('n')) h = Math.max(min, h - dy);
+    if (keep && side.length === 2) {
+      const k = Math.max(w / box.w, h / box.h);
+      w = box.w * k;
+      h = box.h * k;
+    }
+    if (side.includes('w')) x = box.x + box.w - w;
+    if (side.includes('n')) y = box.y + box.h - h;
+    return { x, y, w, h };
+  }
+
+  function normalizeFix(fix) {
+    const f = { ...NO_FIX, ...fix };
+    const num = (v, low, high, or) => (Number.isFinite(v) ? clamp(v, low, high) : or);
+    return {
+      turn: num(f.turn, -45, 45, 0), flip: Boolean(f.flip),
+      light: num(f.light, 0.4, 1.8, 1), contrast: num(f.contrast, 0.4, 1.8, 1), color: num(f.color, 0, 2, 1),
+    };
+  }
+
+  // How much a turned picture has to grow so its box stays full
+  function coverTurn(turn, w, h) {
+    const a = Math.abs((turn * Math.PI) / 180);
+    return Math.cos(a) + Math.sin(a) * Math.max(w / h, h / w);
   }
   /* __KFR_CORE_END__ */
 
@@ -6018,7 +6178,52 @@
     .prev.is-tall { overflow: auto; place-items: start center; scrollbar-color: #555555 transparent; }
     .prev.is-tall .sheet { width: min(100cqw, 900px); }
     .sheet canvas { display: block; width: 100%; height: 100%; }
-    .fr .sheet .spot { position: absolute; padding: 0; min-height: 0; background: none; border-radius: 0; cursor: grab; touch-action: none; }
+    .mid { position: relative; min-width: 0; min-height: 0; display: grid; grid-template-rows: auto minmax(0, 1fr); }
+    .tools { display: flex; align-items: center; gap: 8px; padding: 10px 12px 0; min-height: 44px; }
+    .tools .sub { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; }
+    .tools > button, .tools > .seg { flex: none; }
+    .fr .tools > button { white-space: nowrap; }
+    .fr .sheet :is(.spot, .tile-box, .part-box) { position: absolute; padding: 0; min-height: 0; background: none; border-radius: 0; cursor: grab; touch-action: none; }
+    .fr .sheet .spot.sel { cursor: move; }
+    .fr .sheet .tile-box { cursor: move; box-shadow: inset 0 0 0 1px #ffffff66, inset 0 0 0 2px #00000044; }
+    .fr .sheet .part-box { cursor: move; outline-offset: 3px; }
+    .fr .sheet .part-box:hover { outline: 1px dashed #ffffff; box-shadow: 0 0 0 4px #00000044; }
+    .fr .sheet .part-box.sel, .fr .sheet .tile-box.sel { outline: none; box-shadow: none; }
+    .fr .sheet .tile-box:hover { box-shadow: inset 0 0 0 2px #ffffff, inset 0 0 0 3px #00000088; }
+    .fr .sheet .spot.over { box-shadow: inset 0 0 0 5px #ffe14a, inset 0 0 0 7px #000000; background: #ffe14a33; }
+    .handles { position: absolute; pointer-events: none; box-shadow: 0 0 0 1.5px #ffffff, 0 0 0 3px #000000aa; }
+    .fr .handles .grip { position: absolute; pointer-events: auto; width: 13px; height: 13px; min-height: 0; padding: 0; margin: -6.5px; background: #ffffff; border-radius: 3px; box-shadow: 0 0 0 1.5px #000000; touch-action: none; }
+    .handles .grip::after { content: ""; position: absolute; inset: -7px; }
+    .fr .handles .is-nw { left: 0; top: 0; cursor: nwse-resize; }
+    .fr .handles .is-ne { left: 100%; top: 0; cursor: nesw-resize; }
+    .fr .handles .is-sw { left: 0; top: 100%; cursor: nesw-resize; }
+    .fr .handles .is-se { left: 100%; top: 100%; cursor: nwse-resize; }
+    .fr .handles .is-n { left: 50%; top: 0; cursor: ns-resize; }
+    .fr .handles .is-s { left: 50%; top: 100%; cursor: ns-resize; }
+    .fr .handles .is-w { left: 0; top: 50%; cursor: ew-resize; }
+    .fr .handles .is-e { left: 100%; top: 50%; cursor: ew-resize; }
+    .fr .handles .is-turn { left: 50%; top: -24px; border-radius: 50%; cursor: grab; }
+    .guide { position: absolute; background: #ff4fa3; pointer-events: none; }
+    .guide.is-x { top: 0; bottom: 0; width: 1px; }
+    .guide.is-y { left: 0; right: 0; height: 1px; }
+    .tier-row { position: absolute; left: 0; right: 0; pointer-events: none; }
+    .tier-row.over { box-shadow: inset 0 0 0 4px #ffe14a; }
+    .ghost { position: fixed; left: 0; top: 0; z-index: 30; width: 150px; margin: -42px 0 0 -75px; pointer-events: none; box-shadow: 0 6px 24px #000000aa, 0 0 0 2px #ffffff; }
+    .ghost img { display: block; width: 100%; }
+    .pop { position: absolute; z-index: 5; width: 272px; max-height: calc(100% - 16px); overflow: auto; padding: 12px; display: grid; gap: 9px; background: #2a2a2a; border-radius: 10px; box-shadow: 0 0 0 1px #484848, 0 12px 32px #000000aa; }
+    .pop[hidden] { display: none; }
+    .fr .pop textarea { min-height: 54px; resize: vertical; }
+    .slide { display: grid; grid-template-columns: 84px minmax(0, 1fr) 48px; gap: 8px; align-items: center; font-size: 13px; color: var(--sub); min-height: 26px; }
+    .slide input { width: 100%; margin: 0; accent-color: #ffffff; }
+    .slide output { text-align: right; font-variant-numeric: tabular-nums; }
+    .colr { font-size: 13px; color: var(--sub); min-height: 32px; }
+    .picked { display: grid; gap: 9px; padding-bottom: 16px; border-bottom: 1px solid var(--line, #333333); }
+    .fr .picked .swap { margin: 0; }
+    .fr .picked .wide { width: 100%; margin-top: 6px; }
+    .picked .seg + .seg { margin-top: 5px; }
+    .fr .hidden-list .row { flex-wrap: wrap; }
+    .fr .hidden-list button { min-height: 30px; font-size: 13px; }
+    .order .off span { opacity: 0.45; text-decoration: line-through; }
     .fr .sheet .spot:hover { box-shadow: inset 0 0 0 2px #ffffff, inset 0 0 0 3px #00000088; }
     .fr .sheet .spot:active { cursor: grabbing; }
     .fr .sheet .spot.sel { box-shadow: inset 0 0 0 4px #ffffff, inset 0 0 0 6px #000000; }
@@ -6030,7 +6235,7 @@
     .fr .arr button { display: grid; gap: 7px; justify-items: center; padding: 8px 2px; font-size: 13px; line-height: 1.15; align-content: start; color: var(--sub); }
     .fr .arr [aria-pressed="true"] { color: #ffffff; }
     .arr svg { width: 30px; height: 36px; fill: currentColor; }
-    .swap { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; max-height: 300px; overflow: auto; margin: 9px 0; padding: 2px; scrollbar-width: thin; }
+    .swap { display: grid; grid-template-columns: repeat(3, 1fr); grid-auto-rows: max-content; gap: 4px; max-height: 300px; overflow: auto; margin: 9px 0; padding: 2px; scrollbar-width: thin; }
     .fr .swap button { padding: 0; overflow: hidden; position: relative; min-height: 0; aspect-ratio: 4 / 3; border-radius: 4px; }
     .swap img { width: 100%; height: 100%; object-fit: cover; }
     .swap .on img { opacity: 0.35; }
@@ -6141,6 +6346,8 @@
       .vers { padding: 8px; }
     }
     @media (max-width: 700px) {
+      .tools { overflow-x: auto; scrollbar-width: none; }
+      .tools .sub { display: none; }
       .fr-head { flex-wrap: wrap; height: auto; padding: 4px 6px; gap: 2px; }
       .fr-head .fr-steps { order: 3; flex: 1 0 100%; }
       .fr-head .fr-steps button { flex: 1 0 auto; padding: 0 8px; min-height: 44px; }
@@ -8832,7 +9039,7 @@
   function resetView() {
     Object.assign(view, {
       at: '', done: false, burst: true, grid: false, filter: 'all', picked: new Set(), lastPicked: '',
-      full: false, zoom: false, zoomAt: '50% 50%', who: '', shot: '', look: 'one', spot: null, page: 0,
+      full: false, zoom: false, zoomAt: '50% 50%', who: '', shot: '', look: 'one', spot: null, free: false, typeNow: false, page: 0,
       startedAt: 0, presses: 0, seconds: 0, addingTag: false,
     });
   }
@@ -9018,13 +9225,15 @@
   // --- Changes, Undo and Redo ---
   const redoStack = [];
 
+  const cardOptions = () => Object.fromEntries(CARD_UNDO_KEYS.map((name) => [name, settings[name]]));
+
   // Every change goes through here. `once` groups the small steps of one drag or one text field.
   function edit(label, change, once) {
     const before = undoStack.length;
     const top = undoStack[before - 1];
     if (once) pushUndoOnce(once, label);
     else pushUndo(label, session);
-    if (undoStack[undoStack.length - 1] !== top) Object.assign(undoStack[undoStack.length - 1], { at: view.at, tab: activeTab, who: view.who });
+    if (undoStack[undoStack.length - 1] !== top) Object.assign(undoStack[undoStack.length - 1], { at: view.at, tab: activeTab, who: view.who, look: cardOptions() });
     redoStack.length = 0;
     change(session);
     scheduleSave();
@@ -9038,7 +9247,8 @@
       showDrawerToast(back ? 'Nothing to undo' : 'Nothing to redo', 'info');
       return;
     }
-    to.push({ label: step.label, snapshot: JSON.stringify(session), at: view.at, tab: activeTab, who: view.who });
+    to.push({ label: step.label, snapshot: JSON.stringify(session), at: view.at, tab: activeTab, who: view.who, look: cardOptions() });
+    if (step.look && !sameValue(step.look, cardOptions())) patchSettings(step.look);
     const { revision } = session;
     session = migrateSession(JSON.parse(step.snapshot));
     session.revision = revision;
@@ -9276,9 +9486,9 @@
       h('div', { className: 'fr-helpgrid' },
         table('Sort', [['1 to 9', 'Give the outlined pictures to a member'], ['Shift + number', 'Only this shot, or the whole burst when bursts are off'], ['0', 'Group picture'], ['X', 'Skip. Skipped pictures are kept'], ['← or →', 'Shot by shot'], ['↑ or ↓', 'Burst by burst'], ['Space', 'Put it on the card'], ['B', 'Whole bursts on or off'], ['G', 'Grid, to select many at once'], ['Backspace', 'Back to unsorted']]),
         table('Rate', [['1 to 0', 'Score. 0 is 10'], ['8 then 5', 'Makes 8.5'], ['↑ or ↓', 'Half a point'], ['← or →', 'Pictures of this member'], ['Space', 'Put it on the card'], ['M', 'Make it the main picture'], ['C', 'Compare two pictures'], ['V', 'See all pictures'], ['Q to K', 'Tags'], ['L', 'Favorite'], ['N', 'Note'], ['Backspace', 'Clear the score']]),
-        table('Card', [['← or →', 'Other versions, or other pictures for the one you clicked'], ['1 to 5', 'Pictures of each member'], ['T', 'Group picture on top'], ['O', 'One card per member'], ['Enter', 'Copy the picture'], ['S', 'Save the PNG']]),
+        table('Card', [['← or →', 'Other versions, or other pictures for the one you clicked'], ['1 to 5', 'Pictures of each member'], ['M', 'Trade places or move freely'], ['A', 'Add text'], ['Del', 'Hide or take off what you clicked'], ['Arrows', 'Move it a little. Shift moves it more'], ['+ or -', 'Bigger or smaller'], ['[ or ]', 'To the back or front'], ['T', 'Group picture on top'], ['O', 'One card per member'], ['Enter', 'Copy the picture'], ['S', 'Save the PNG']]),
         table('Everywhere', [['Enter', 'The next step'], ['Z', 'Undo'], ['Shift + Z', 'Redo'], ['F', 'Full screen'], ['/ or Ctrl + K', 'Find anything'], ['Esc', 'Back out of what is open']])),
-      h('p', { className: 'sub', text: 'Click a picture to zoom in. Right-click it for a menu. Drag pictures from the strip or the grid onto a member.' })
+      h('p', { className: 'sub', text: 'Click a picture to zoom in. Right-click it for a menu. Drag pictures from the strip or the grid onto a member. On the card, drag to trade places and click anything to change it.' })
     );
     helpEl.showModal();
   }
@@ -9306,6 +9516,9 @@
       add('Grid of all pictures', inStep('sort', () => showGrid(true)), 'G');
       for (const v of CARD_VERSIONS) add(`Card: ${v.name}`, inStep('card', () => useVersion(v)));
       add('One card per member', inStep('card', () => setCard({ cardEach: !settings.cardEach })), 'O');
+      add('Move things freely on the card', inStep('card', () => setFree(true)), 'M');
+      add('Add text to the card', inStep('card', addText), 'A');
+      add('Add a picture to the card', inStep('card', () => { view.spot = { kind: 'add' }; renderActiveTab(); }));
       add('Copy the card', inStep('card', copyCard), 'Enter');
       add('Save the card as PNG', inStep('card', saveCard), 'S');
       add('Full screen', () => setFullScreen(!view.full), 'F');
@@ -9424,7 +9637,9 @@
     };
     if ((event.ctrlKey || event.metaKey) && code === 'KeyK') return done(openFind);
     if (typing) {
-      if (code === 'Escape' || (code === 'Enter' && target.dataset.focus === 'note')) done(() => target.blur());
+      const word = activeTab === 'card' && /^word-/.test(target.dataset.focus || '');
+      if (word && (code === 'Escape' || (code === 'Enter' && target.tagName === 'INPUT'))) done(dropPick);
+      else if (code === 'Escape' || (code === 'Enter' && target.dataset.focus === 'note')) done(() => target.blur());
       return;
     }
     if (event.ctrlKey || event.metaKey) {
@@ -9528,7 +9743,8 @@
     setTierCuts(settings.tierCuts);
     const theme = resolveCardTheme(settings);
     const layout = solveGrid(visibleMembers.length, cardShape(settings), settings.cardColumns);
-    const { preset, tiles } = layout;
+    const { preset } = layout;
+    const tiles = placeTiles(layout.tiles, visibleMembers.map((m) => m.id), settings, preset.width, preset.height);
 
     const canvas = document.createElement('canvas');
     canvas.width = preset.width * scale;
@@ -9537,7 +9753,7 @@
     if (!ctx) throw new Error('Card Canvas 2D context unavailable.');
     ctx.scale(scale, scale);
     ctx.imageSmoothingQuality = 'high';
-    canvas.spots = [];
+    wireCanvas(ctx, settings);
 
     // Background gradient
     const bgGrad = ctx.createLinearGradient(0, 0, preset.width, preset.height);
@@ -9600,7 +9816,7 @@
     const showAverage = settings.showAverage && settings.showScores;
     const avgMeasure = showAverage ? 190 : 0;
     const headerMain = songTitle ? `${groupTitle} · ${songTitle}` : groupTitle;
-    ctx.fillText(truncateText(ctx, headerMain, preset.width - padX * 2 - avgMeasure), padX, preset.margin + 14);
+    ctx.part('title', ['group', 'title'], () => ctx.fillText(truncateText(ctx, headerMain, preset.width - padX * 2 - avgMeasure), padX, preset.margin + 14));
 
     // Subheader (show + date + optional era badge)
     const subParts = [];
@@ -9623,24 +9839,24 @@
     const truncatedSub = truncateText(ctx, subText, maxSubW);
     ctx.fillStyle = theme.sub;
     ctx.font = `500 ${subFontSize}px ${FONT_STACK}`;
-    ctx.fillText(truncatedSub, padX, subY);
+    ctx.part('details', ['show', 'date'], () => ctx.fillText(truncatedSub, padX, subY));
     if (eraBadge && eraW > 0) {
       const bx = padX + ctx.measureText(truncatedSub).width + 12;
       const bh = isSquare ? 26 : 30;
       const by = subY - 1;
-      roundRectPath(ctx, bx, by, eraW, bh, 999);
-      ctx.fillStyle = theme.pill;
-      ctx.fill();
-      ctx.lineWidth = 1.5;
-      ctx.strokeStyle = theme.accent;
-      ctx.stroke();
-      ctx.fillStyle = theme.text;
-      ctx.font = `700 ${isSquare ? 15 : 17}px ${FONT_STACK}`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(truncateText(ctx, eraBadge, eraW - 18), bx + eraW / 2, by + bh / 2 + 1);
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'top';
+      ctx.part('era', ['era'], () => {
+        roundRectPath(ctx, bx, by, eraW, bh, 999);
+        ctx.fillStyle = theme.pill;
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = theme.accent;
+        ctx.stroke();
+        ctx.fillStyle = theme.text;
+        ctx.font = `700 ${isSquare ? 15 : 17}px ${FONT_STACK}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(truncateText(ctx, eraBadge, eraW - 18), bx + eraW / 2, by + bh / 2 + 1);
+      }, { x: bx, y: by, w: eraW, h: bh });
     }
 
     // Average pill
@@ -9649,36 +9865,37 @@
       const pillH = isSquare ? 44 : 52;
       const pillX = preset.width - padX - pillW;
       const pillY = preset.margin + (isSquare ? 24 : 36);
-      roundRectPath(ctx, pillX, pillY, pillW, pillH, 999);
-      ctx.fillStyle = theme.pill;
-      ctx.fill();
-      ctx.lineWidth = 2;
-      ctx.strokeStyle = theme.accent;
-      ctx.stroke();
+      ctx.part('average', ['average'], () => {
+        roundRectPath(ctx, pillX, pillY, pillW, pillH, 999);
+        ctx.fillStyle = theme.pill;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = theme.accent;
+        ctx.stroke();
 
-      ctx.fillStyle = theme.text;
-      ctx.font = `700 ${isSquare ? 20 : 24}px ${FONT_STACK}`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(avgText, pillX + pillW / 2, pillY + pillH / 2 + 1);
-      ctx.textAlign = 'left';
+        ctx.fillStyle = theme.text;
+        ctx.font = `700 ${isSquare ? 20 : 24}px ${FONT_STACK}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(avgText, pillX + pillW / 2, pillY + pillH / 2 + 1);
+      }, { x: pillX, y: pillY, w: pillW, h: pillH });
     }
 
     const pictures = await loadCardPictures(session, visibleMembers.map((m) => m.id), settings, small);
 
     // Draw member tiles
-    for (let i = 0; i < tiles.length; i++) {
-      const tile = tiles[i];
+    eachTile(ctx, settings, tiles, visibleMembers.map((m) => m.id), (tile, i) => {
       const member = visibleMembers[i];
+      const round = settings.cardRound || 20;
       const tier = scoreToTier(member.score);
       // Tier colors would give the scores away when they are hidden
       const borderColor = !settings.showScores || !tier ? tierBorderColor(null) : tier === 'A' ? theme.accent : tierBorderColor(tier);
 
       ctx.save();
-      roundRectPath(ctx, tile.x, tile.y, tile.w, tile.h, 20);
+      roundRectPath(ctx, tile.x, tile.y, tile.w, tile.h, round);
       ctx.clip();
 
-      if (!drawPictures(ctx, pictures.get(member.id), tile, settings, member.id, canvas.spots)) {
+      if (!drawPictures(ctx, pictures.get(member.id), tile, settings, member.id)) {
         ctx.fillStyle = theme.empty;
         ctx.fillRect(tile.x, tile.y, tile.w, tile.h);
         ctx.fillStyle = '#52525b';
@@ -9704,15 +9921,16 @@
         const badgeSize = clamp(Math.round(tile.w * 0.16), 36, 56);
         const bx = tile.x + tile.w - badgeSize - 12;
         const by = tile.y + 12;
-        roundRectPath(ctx, bx, by, badgeSize, Math.round(badgeSize * 0.72), 12);
-        ctx.fillStyle = tier === 'S' ? 'rgba(245, 158, 11, 0.94)' : tier === 'A' ? theme.accent : 'rgba(30, 41, 59, 0.88)';
-        ctx.fill();
-        ctx.fillStyle = tier === 'S' ? '#18181b' : '#f8fafc';
-        ctx.font = `800 ${Math.round(badgeSize * 0.4)}px ${FONT_STACK}`;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(badgeText, bx + badgeSize / 2, by + (badgeSize * 0.72) / 2 + 1);
-        ctx.textAlign = 'left';
+        ctx.part(`score:${member.id}`, ['score'], () => {
+          roundRectPath(ctx, bx, by, badgeSize, Math.round(badgeSize * 0.72), 12);
+          ctx.fillStyle = tier === 'S' ? 'rgba(245, 158, 11, 0.94)' : tier === 'A' ? theme.accent : 'rgba(30, 41, 59, 0.88)';
+          ctx.fill();
+          ctx.fillStyle = tier === 'S' ? '#18181b' : '#f8fafc';
+          ctx.font = `800 ${Math.round(badgeSize * 0.4)}px ${FONT_STACK}`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(badgeText, bx + badgeSize / 2, by + (badgeSize * 0.72) / 2 + 1);
+        }, { x: bx, y: by, w: badgeSize, h: Math.round(badgeSize * 0.72) });
       }
 
       // Name + optional note
@@ -9725,24 +9943,24 @@
       if (noteText) {
         ctx.fillStyle = '#d4d4d8';
         ctx.font = `500 ${clamp(Math.round(nameSize * 0.56), 12, 16)}px ${FONT_STACK}`;
-        ctx.fillText(truncateText(ctx, noteText, tile.w - innerPad * 2), tile.x + innerPad, tile.y + tile.h - 12);
+        ctx.part(`note:${member.id}`, ['note'], () => ctx.fillText(truncateText(ctx, noteText, tile.w - innerPad * 2), tile.x + innerPad, tile.y + tile.h - 12));
         ctx.fillStyle = '#ffffff';
         ctx.font = `700 ${nameSize}px ${FONT_STACK}`;
-        ctx.fillText(truncateText(ctx, member.name, tile.w - innerPad * 2), tile.x + innerPad, tile.y + tile.h - 16 - clamp(Math.round(nameSize * 0.62), 14, 19));
+        ctx.part(`name:${member.id}`, ['name'], () => ctx.fillText(truncateText(ctx, member.name, tile.w - innerPad * 2), tile.x + innerPad, tile.y + tile.h - 16 - clamp(Math.round(nameSize * 0.62), 14, 19)));
       } else {
         ctx.fillStyle = '#ffffff';
         ctx.font = `700 ${nameSize}px ${FONT_STACK}`;
-        ctx.fillText(truncateText(ctx, member.name, tile.w - innerPad * 2), tile.x + innerPad, tile.y + tile.h - 14);
+        ctx.part(`name:${member.id}`, ['name'], () => ctx.fillText(truncateText(ctx, member.name, tile.w - innerPad * 2), tile.x + innerPad, tile.y + tile.h - 14));
       }
 
       ctx.restore();
 
       // Tile border
-      roundRectPath(ctx, tile.x + 1.5, tile.y + 1.5, tile.w - 3, tile.h - 3, 20);
+      roundRectPath(ctx, tile.x + 1.5, tile.y + 1.5, tile.w - 3, tile.h - 3, round);
       ctx.lineWidth = 3;
       ctx.strokeStyle = borderColor;
       ctx.stroke();
-    }
+    });
 
     // Footer
     const fy = preset.height - preset.footerH;
@@ -9761,7 +9979,7 @@
       ctx.font = `700 15px ${FONT_STACK}`;
       ctx.textBaseline = 'top';
       ctx.textAlign = 'center';
-      ctx.fillText(truncateText(ctx, rankStrip, preset.width - padX * 2), preset.width / 2, fy + 8);
+      ctx.part('top3', ['top3'], () => ctx.fillText(truncateText(ctx, rankStrip, preset.width - padX * 2), preset.width / 2, fy + 8));
       ctx.textAlign = 'left';
     }
 
@@ -9779,13 +9997,13 @@
 
     ctx.fillStyle = theme.sub;
     ctx.font = `500 18px ${FONT_STACK}`;
-    ctx.fillText(truncateText(ctx, leftLabel, preset.width - padX * 2 - mvpMaxW - 20), padX, fCenterY);
+    ctx.part('credit', ['caption', 'handle', 'video'], () => ctx.fillText(truncateText(ctx, leftLabel, preset.width - padX * 2 - mvpMaxW - 20), padX, fCenterY));
 
     if (showMvp) {
       ctx.fillStyle = theme.mvp;
       ctx.font = `700 18px ${FONT_STACK}`;
       ctx.textAlign = 'right';
-      ctx.fillText(truncateText(ctx, mvpLabel, mvpMaxW), preset.width - padX, fCenterY);
+      ctx.part('mvp', ['mvp'], () => ctx.fillText(truncateText(ctx, mvpLabel, mvpMaxW), preset.width - padX, fCenterY));
       ctx.textAlign = 'left';
     }
 
@@ -9802,6 +10020,7 @@
       ctx.restore();
     }
 
+    await drawExtras(ctx, session, settings, preset.width, preset.height, theme.text, small);
     return canvas;
   }
 
@@ -9835,52 +10054,229 @@
   // Loads what a card shows of each member: Map of member id (or the group pile) to pictures
   async function loadCardPictures(session, places, settings, small) {
     const list = pictureList(session, pictureTime);
-    const count = settings.cardArrange === 'one' ? 1 : settings.cardPictures;
     const out = new Map();
     await Promise.all(places.map(async (place) => {
-      const ids = cardPictures(session, place, place === GROUP_PILE ? 1 : count, list, isBlurryPicture);
+      const ids = cardPictures(session, place, howFor(settings, place).count, list, isBlurryPicture);
       const pictures = await Promise.all(ids.map(async (id) => ({ id, image: await cardImage(id, small), crop: pictureCrop(session, id, list) })));
       out.set(place, pictures.filter((p) => p.image));
     }));
     return out;
   }
 
+  // --- What can be clicked and changed on a card ---
+  // A box in the drawing's own units, as shares of the finished picture and with its turn in degrees
+  function boxOnCard(ctx, b) {
+    const at = ctx.getTransform();
+    const k = Math.hypot(at.a, at.b);
+    const cx = b.x + b.w / 2;
+    const cy = b.y + b.h / 2;
+    const w = (b.w * k) / ctx.canvas.width;
+    const h = (b.h * k) / ctx.canvas.height;
+    return {
+      x: (at.a * cx + at.c * cy + at.e) / ctx.canvas.width - w / 2,
+      y: (at.b * cx + at.d * cy + at.f) / ctx.canvas.height - h / 2,
+      w, h, turn: (Math.atan2(at.b, at.a) * 180) / Math.PI,
+    };
+  }
+
+  // Adds ctx.part(key, fields, draw, box) for everything that isn't a picture. It draws the part where
+  // it was moved to, and notes on the canvas where it ended up. `fields` are the words in it. `box` is
+  // for parts with a background. Without one, the letters themselves are the box.
+  function wireCanvas(ctx, settings) {
+    const { canvas } = ctx;
+    Object.assign(canvas, { spots: [], tiles: [], parts: [], extras: [], rows: [] });
+    const own = (settings.edits && settings.edits.parts[cardKeyOf(settings)]) || {};
+    const paint = ctx.fillText.bind(ctx);
+    let marks = null;
+    let color = '';
+    let ink = '';
+    const waiting = [];
+    ctx.fillText = (text, x, y) => {
+      if (!marks || !text) {
+        paint(text, x, y);
+        return;
+      }
+      const m = ctx.measureText(text);
+      marks.push({ x: x - m.actualBoundingBoxLeft, y: y - m.actualBoundingBoxAscent, w: m.actualBoundingBoxLeft + m.actualBoundingBoxRight, h: m.actualBoundingBoxAscent + m.actualBoundingBoxDescent });
+      if (color) ctx.fillStyle = color;
+      ink = ctx.fillStyle;
+      paint(text, x, y);
+    };
+    const run = (draw, box) => {
+      marks = [];
+      ctx.save();
+      draw();
+      ctx.restore();
+      const all = box ? [box] : marks;
+      marks = null;
+      if (!all.length) return null;
+      const x = Math.min(...all.map((b) => b.x));
+      const y = Math.min(...all.map((b) => b.y));
+      return { x, y, w: Math.max(...all.map((b) => b.x + b.w)) - x, h: Math.max(...all.map((b) => b.y + b.h)) - y };
+    };
+    ctx.part = (key, fields, draw, box) => {
+      const e = own[key] || {};
+      if (e.hide) return;
+      if (e.x || e.y) {
+        // Something moved goes on top of everything, or it could end up behind a picture
+        const state = Object.fromEntries(['font', 'fillStyle', 'textAlign', 'textBaseline', 'letterSpacing', 'globalAlpha'].map((name) => [name, ctx[name]]));
+        const at = ctx.getTransform();
+        waiting.push(() => {
+          ctx.save();
+          ctx.setTransform(at);
+          Object.assign(ctx, state);
+          put(key, e, fields, draw, box);
+          ctx.restore();
+        });
+      } else put(key, e, fields, draw, box);
+    };
+    ctx.finishParts = () => waiting.splice(0).forEach((later) => later());
+    const put = (key, e, fields, draw, box) => {
+      ctx.save();
+      if (e.x || e.y || e.turn || (e.size && e.size !== 1)) {
+        // Draw it unseen once to learn its middle
+        ctx.save();
+        ctx.globalAlpha = 0;
+        const b = run(draw, box);
+        ctx.restore();
+        if (b) {
+          // The move is in shares of the card, whatever the part itself is turned by
+          const at = ctx.getTransform();
+          at.e += (e.x || 0) * canvas.width;
+          at.f += (e.y || 0) * canvas.height;
+          ctx.setTransform(at);
+          ctx.translate(b.x + b.w / 2, b.y + b.h / 2);
+          ctx.rotate(((e.turn || 0) * Math.PI) / 180);
+          ctx.scale(e.size || 1, e.size || 1);
+          ctx.translate(-b.x - b.w / 2, -b.y - b.h / 2);
+        }
+      }
+      color = e.color || '';
+      const b = run(draw, box);
+      color = '';
+      if (b) canvas.parts.push({ key, fields, ink: String(ink), ...boxOnCard(ctx, b) });
+      ctx.restore();
+    };
+  }
+
+  // Draws the members' boxes from back to front, each turned the way it was put
+  function eachTile(ctx, settings, tiles, ids, draw, first = 0) {
+    const own = (settings.edits && settings.edits.tiles[cardKeyOf(settings)]) || {};
+    const z = (i) => (own[ids[i]] && own[ids[i]].z) || 0;
+    const order = tiles.map((_, i) => i).filter((i) => i >= first && ids[i]).sort((a, b) => z(a) - z(b) || a - b);
+    for (const i of order) {
+      const t = tiles[i];
+      ctx.save();
+      const turn = (own[ids[i]] && own[ids[i]].turn) || 0;
+      if (turn) {
+        ctx.translate(t.x + t.w / 2, t.y + t.h / 2);
+        ctx.rotate((turn * Math.PI) / 180);
+        ctx.translate(-t.x - t.w / 2, -t.y - t.h / 2);
+      }
+      ctx.canvas.tiles.push({ place: ids[i], ...boxOnCard(ctx, t) });
+      draw(t, i);
+      ctx.restore();
+    }
+  }
+
+  // Draws a picture into a box: cropped, then turned, mirrored and colored the way it was set
+  function paintPicture(ctx, image, crop, fix, b, round) {
+    const sr = sourceRect(image.width, image.height, b.w / b.h, crop);
+    const f = normalizeFix(fix);
+    const plain = sameValue(f, NO_FIX);
+    if (plain && !round) {
+      ctx.drawImage(image, sr.sx, sr.sy, sr.sw, sr.sh, b.x, b.y, b.w, b.h);
+      return;
+    }
+    ctx.save();
+    roundRectPath(ctx, b.x, b.y, b.w, b.h, round);
+    ctx.clip();
+    if (f.light !== 1 || f.contrast !== 1 || f.color !== 1) ctx.filter = `brightness(${f.light}) contrast(${f.contrast}) saturate(${f.color})`;
+    ctx.translate(b.x + b.w / 2, b.y + b.h / 2);
+    ctx.rotate((f.turn * Math.PI) / 180);
+    const k = coverTurn(f.turn, b.w, b.h);
+    ctx.scale(f.flip ? -k : k, k);
+    ctx.drawImage(image, sr.sx, sr.sy, sr.sw, sr.sh, -b.w / 2, -b.h / 2, b.w, b.h);
+    ctx.restore();
+  }
+
   // Draws one member's pictures into their box. Returns false when there are none.
-  // Where each one landed is noted in `spots`, in card pixels, so the app can tell what was clicked.
-  function drawPictures(ctx, pictures, box, settings, place, spots) {
+  // Where each one landed is noted on the canvas, so the app can tell what was clicked.
+  function drawPictures(ctx, pictures, box, settings, place) {
     if (!pictures || !pictures.length || !(box.w > 0 && box.h > 0)) return false;
-    const boxes = splitPictures(settings.cardArrange, pictures.length, box, clamp(box.w * 0.008, 2, 5));
+    const gap = Math.max(clamp(box.w * 0.008, 2, 5), (settings.cardGap || 0) / 2);
+    const boxes = splitPictures(howFor(settings, place).arrange, pictures.length, box, gap, settings.cardShare / 100 || undefined);
     pictures.slice(0, boxes.length).forEach(({ id, image, crop }, i) => {
       const b = boxes[i];
-      const sr = sourceRect(image.width, image.height, b.w / b.h, crop);
-      ctx.drawImage(image, sr.sx, sr.sy, sr.sw, sr.sh, b.x, b.y, b.w, b.h);
-      if (!spots) return;
-      const at = ctx.getTransform();
-      const corners = [[b.x, b.y], [b.x + b.w, b.y], [b.x, b.y + b.h], [b.x + b.w, b.y + b.h]]
-        .map(([x, y]) => [at.a * x + at.c * y + at.e, at.b * x + at.d * y + at.f]);
-      const xs = corners.map((c) => c[0]);
-      const ys = corners.map((c) => c[1]);
-      const x = Math.min(...xs) / ctx.canvas.width;
-      const y = Math.min(...ys) / ctx.canvas.height;
-      spots.push({
-        place, i, id, x, y,
-        w: Math.max(...xs) / ctx.canvas.width - x,
-        h: Math.max(...ys) / ctx.canvas.height - y,
-        shape: b.w / b.h,
-      });
+      paintPicture(ctx, image, crop, settings.edits && settings.edits.fix[id], b, settings.cardRound || 0);
+      if (ctx.canvas.spots) ctx.canvas.spots.push({ place, i, id, ...boxOnCard(ctx, b), shape: b.w / b.h });
     });
     return true;
   }
 
+  // --- Text and pictures added by hand ---
+  const extraFont = (font, px) => ({
+    bold: `italic 900 ${px}px "KFR Barlow", ${FONT_STACK}`,
+    serif: `400 ${px}px "KFR Bodoni", ${FONT_STACK}`,
+    round: `400 ${px}px "KFR Jua", ${FONT_STACK}`,
+    pen: `400 ${px}px "KFR Pen", ${FONT_STACK}`,
+  }[font] || `700 ${px}px ${FONT_STACK}`);
+
+  async function drawExtras(ctx, session, settings, width, height, ink, small) {
+    ctx.finishParts();
+    const extras = settings.edits ? settings.edits.extras : [];
+    if (!extras.length) return;
+    await loadLookFonts(window);
+    for (const x of extras) {
+      const image = x.picture ? await cardImage(x.picture, small) : null;
+      if (x.picture && !image) continue;
+      ctx.save();
+      ctx.translate(x.x * width, x.y * height);
+      ctx.rotate(((x.turn || 0) * Math.PI) / 180);
+      let w = (x.w || 0.3) * width;
+      let h = (x.h || 0.2) * height;
+      if (image) {
+        if (x.back) {
+          const edge = Math.min(w, h) * 0.035;
+          ctx.fillStyle = x.color || '#ffffff';
+          ctx.fillRect(-w / 2 - edge, -h / 2 - edge, w + edge * 2, h + edge * 2);
+        }
+        paintPicture(ctx, image, cropOf(session, x.picture), settings.edits.fix[x.picture], { x: -w / 2, y: -h / 2, w, h }, settings.cardRound || 0);
+      } else {
+        const px = (x.size || 0.06) * width;
+        const lines = (x.text || ' ').split('\n');
+        ctx.font = extraFont(x.font, px);
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        w = Math.max(px, ...lines.map((l) => ctx.measureText(l).width));
+        h = lines.length * px * 1.15;
+        const color = x.color || (x.back ? '#ffffff' : ink);
+        if (x.back) {
+          ctx.fillStyle = hexLuminance(normalizeHexColor(color, '#ffffff')) > 0.35 ? '#0c0c0f' : '#ffffff';
+          w += px * 0.7;
+          h += px * 0.35;
+          roundRectPath(ctx, -w / 2, -h / 2, w, h, px * 0.18);
+          ctx.fill();
+        }
+        ctx.fillStyle = color;
+        lines.forEach((l, i) => ctx.fillText(l, 0, (i - (lines.length - 1) / 2) * px * 1.15 + px * 0.04));
+      }
+      ctx.canvas.extras.push({ id: x.id, ...boxOnCard(ctx, { x: -w / 2, y: -h / 2, w, h }) });
+      ctx.restore();
+    }
+  }
+
+  // The size that fits one line into maxW
+  function fitSize(ctx, text, maxW, size, font, minSize) {
+    ctx.font = font(size);
+    const w = ctx.measureText(text).width;
+    return w > maxW ? Math.max(minSize || size * 0.45, Math.floor((size * maxW) / w)) : size;
+  }
+
   // Writes one line, shrinking it to fit before cutting it. Returns the size used.
   function fitText(ctx, text, x, y, maxW, size, font, minSize) {
-    let px = size;
+    const px = fitSize(ctx, text, maxW, size, font, minSize);
     ctx.font = font(px);
-    const w = ctx.measureText(text).width;
-    if (w > maxW) {
-      px = Math.max(minSize || size * 0.45, Math.floor((size * maxW) / w));
-      ctx.font = font(px);
-    }
     ctx.fillText(truncateText(ctx, text, maxW), x, y);
     return px;
   }
@@ -9910,15 +10306,19 @@
     const big = usesBigPhotos(layoutKey, settings.photoSize === 'big', cardShape(settings));
     let ranked = lookOrder(settings, members);
     if (soloId || layoutKey === 'solo') ranked = [ranked.find(({ member }) => member.id === soloId) || ranked[0]].filter(Boolean);
-    const count = settings.cardArrange === 'one' ? 1 : settings.cardPictures;
     const wantsGroup = settings.cardGroup && !soloId && hasGroupBand(layoutKey, big, cardShape(settings));
     const places = ranked.map(({ member }) => member.id);
     const pictures = await loadCardPictures(session, wantsGroup ? [...places, GROUP_PILE] : places, settings, small);
     const groupPicture = wantsGroup && pictures.get(GROUP_PILE).length > 0;
     const layout = solveLook(layoutKey, ranked.length, cardShape(settings), big, {
-      part: biggestPart(settings.cardArrange, count),
+      part: biggestPart(settings.cardArrange, howFor(settings, '').count, settings.cardShare / 100 || undefined),
       band: groupPicture ? { '1:1': 230, '9:16': 420 }[cardShape(settings)] || 300 : 0,
     });
+    const before = layout.tiles;
+    layout.tiles = placeTiles(before, places, settings, layout.width, layout.height);
+    if (layout.groupBox) [layout.groupBox] = placeTiles([layout.groupBox], [GROUP_PILE], { ...settings, cardGap: 0 }, layout.width, layout.height);
+    // A row of text goes along with the photo it belongs to
+    if (layout.rows && layout.rows.map) layout.rows = layout.rows.map((r, i) => ({ ...r, x: r.x + layout.tiles[i + 1].x - before[i + 1].x, y: r.y + layout.tiles[i + 1].y - before[i + 1].y }));
     const canvas = document.createElement('canvas');
     canvas.width = layout.width * scale;
     canvas.height = layout.height * scale;
@@ -9926,7 +10326,7 @@
     if (!ctx) throw new Error('Card Canvas 2D context unavailable.');
     ctx.scale(scale, scale);
     ctx.imageSmoothingQuality = 'high';
-    canvas.spots = [];
+    wireCanvas(ctx, settings);
 
     const stats = computeSessionRatings(all);
     let hue = null;
@@ -9945,16 +10345,21 @@
       }
     }
     const pal = lookPalette(layoutKey, hue);
+    if (settings.cardBack) pal.bg = settings.cardBack;
+    if (settings.cardInk) pal.ink = pal.sub = settings.cardInk;
+    if (settings.cardMark) pal.accent = settings.cardMark;
     ctx.fillStyle = pal.bg;
     ctx.fillRect(0, 0, layout.width, layout.height);
     ctx.textBaseline = 'alphabetic';
-    if (groupPicture) drawPictures(ctx, pictures.get(GROUP_PILE), layout.groupBox, settings, GROUP_PILE, canvas.spots);
+    if (groupPicture) eachTile(ctx, settings, [layout.groupBox], [GROUP_PILE], (t) => drawPictures(ctx, pictures.get(GROUP_PILE), t, settings, GROUP_PILE));
 
     const meta = session.meta || {};
     const group = rosterName || session.groupId || '';
     const title = meta.song || group || 'Outfit ratings';
     const handle = settings.handle ? `@${settings.handle.replace(/^@/, '')}` : '';
     const card = {
+      // Draws every member's box, or those from `first` on
+      tiles: (draw, first = 0) => eachTile(ctx, settings, layout.tiles, places, (t, i) => draw(ranked[i], i, t), first),
       ctx, layout, ranked, pal, stats, settings, title,
       group: meta.song ? group : '',
       show: meta.show || '',
@@ -9976,10 +10381,10 @@
         const k = Math.min(box.w / image.width, box.h / image.height);
         const w = image.width * k;
         const h = image.height * k;
-        drawPictures(ctx, [{ ...list[0], crop: null }], { x: box.x + (box.w - w) / 2, y: box.y + (box.h - h) / 2, w, h }, settings, m.id, canvas.spots);
+        drawPictures(ctx, [{ ...list[0], crop: null }], { x: box.x + (box.w - w) / 2, y: box.y + (box.h - h) / 2, w, h }, settings, m.id);
       },
       photo: (m, box) => {
-        if (drawPictures(ctx, pictures.get(m.id), box, settings, m.id, canvas.spots)) return;
+        if (drawPictures(ctx, pictures.get(m.id), box, settings, m.id)) return;
         ctx.fillStyle = pal.empty;
         ctx.fillRect(box.x, box.y, box.w, box.h);
         if (box.w < 70) return;
@@ -9998,6 +10403,7 @@
       frames: drawFullFrames,
     }[layoutKey];
     draw(card);
+    await drawExtras(ctx, session, settings, layout.width, layout.height, pal.ink, small);
     return canvas;
   }
 
@@ -10008,25 +10414,24 @@
     const { width, height, top } = layout;
 
     // Details on the right, title across the rest
-    const details = [card.group, card.show, card.date, card.era].filter(Boolean);
+    const details = ['group', 'show', 'date', 'era'].map((word) => [card[word], word]).filter(([line]) => line);
     let detailW = 0;
-    details.forEach((line, i) => {
+    details.forEach(([line], i) => {
       ctx.font = text(i === 0 ? 700 : 500)(24);
       detailW = Math.max(detailW, Math.min(300, ctx.measureText(line).width));
     });
     ctx.fillStyle = pal.ink;
     ctx.textAlign = 'right';
-    details.forEach((line, i) => {
+    details.forEach(([line, word], i) => {
       ctx.font = text(i === 0 ? 700 : 500)(24);
-      ctx.fillText(truncateText(ctx, line, 300), width - 36, 62 + i * 33);
+      ctx.part(word, [word], () => ctx.fillText(truncateText(ctx, line, 300), width - 36, 62 + i * 33));
     });
     ctx.textAlign = 'left';
     ctx.letterSpacing = '-4px';
-    fitText(ctx, card.title, 32, top - 66, width - 32 - 36 - detailW - 40, (top - 80) * 1.3, display, 60);
+    ctx.part('title', ['title'], () => fitText(ctx, card.title, 32, top - 66, width - 32 - 36 - detailW - 40, (top - 80) * 1.3, display, 60));
     ctx.letterSpacing = '0px';
 
-    ranked.forEach(({ member }, i) => {
-      const t = layout.tiles[i];
+    card.tiles(({ member }, i, t) => {
       card.photo(member, t);
       const pad = t.x === 0 ? Math.min(36, layout.numeral * 0.28) : 16;
       const x = t.x + pad;
@@ -10036,18 +10441,18 @@
       if (score) {
         ctx.fillStyle = stats.mvpIds.includes(member.id) ? pal.accent : pal.ink;
         ctx.letterSpacing = `${-layout.numeral * 0.03}px`;
-        fitText(ctx, score, x, y, w, layout.numeral, display);
+        ctx.part(`score:${member.id}`, ['score'], () => fitText(ctx, score, x, y, w, layout.numeral, display));
         ctx.letterSpacing = '0px';
       } else y = t.y + t.h + 6;
       y += layout.name * 1.35;
       ctx.fillStyle = pal.ink;
-      fitText(ctx, member.name, x, y, w, layout.name, text(700), 13);
+      ctx.part(`name:${member.id}`, ['name'], () => fitText(ctx, member.name, x, y, w, layout.name, text(700), 13));
       const note = card.noteOf(member);
       if (!note) return;
       const small = clamp(layout.name * 0.72, 14, 19);
       ctx.fillStyle = pal.sub;
       ctx.font = text(400)(small);
-      wrapText(ctx, note, w, layout.rows > 2 ? 1 : 2).forEach((line, n) => ctx.fillText(line, x, y + small * (1.4 + n * 1.2)));
+      ctx.part(`note:${member.id}`, ['note'], () => wrapText(ctx, note, w, layout.rows > 2 ? 1 : 2).forEach((line, n) => ctx.fillText(line, x, y + small * (1.4 + n * 1.2))));
     });
 
     ctx.fillStyle = pal.ink;
@@ -10055,11 +10460,11 @@
     const right = [card.average, card.mvp].filter(Boolean).join('   ');
     const rightText = truncateText(ctx, right, width * 0.55);
     ctx.textAlign = 'right';
-    ctx.fillText(rightText, width - 36, height - 26);
+    ctx.part('average', ['average', 'mvp'], () => ctx.fillText(rightText, width - 36, height - 26));
     ctx.textAlign = 'left';
     ctx.font = text(500)(20);
     ctx.fillStyle = pal.sub;
-    ctx.fillText(truncateText(ctx, card.credit, width - 100 - ctx.measureText(rightText).width), 36, height - 26);
+    ctx.part('credit', ['caption', 'handle'], () => ctx.fillText(truncateText(ctx, card.credit, width - 100 - ctx.measureText(rightText).width), 36, height - 26));
   }
 
   // Holographic for S, silver for A, white for the rest
@@ -10079,7 +10484,11 @@
   }
 
   // A heart with the score in it, by the top right corner of a card
-  function drawHeart(ctx, score, right, top, z, color, font) {
+  function drawHeart(ctx, key, score, right, top, z, color, font) {
+    ctx.part(key, ['score'], () => paintHeart(ctx, score, right, top, z, color, font), { x: right - z * 0.86, y: top - z * 0.06, w: z * 0.94, h: z * 0.9 });
+  }
+
+  function paintHeart(ctx, score, right, top, z, color, font) {
     ctx.save();
     ctx.translate(right - z * 0.84, top - z * 0.14);
     ctx.rotate(0.157);
@@ -10123,12 +10532,11 @@
     const titleW = tiles.length > 1 && tiles.length <= 4 ? tiles[1].x - 58 - 30 : width - 116;
     const line = layout.top - (height > 1200 ? 120 : 98);
     ctx.fillStyle = pal.ink;
-    fitText(ctx, card.title, 56, line, titleW, height > 1200 ? 104 : 84, round, 44);
-    fitText(ctx, [card.group, card.show, card.date, card.era].filter(Boolean).join(', '), 58, line + 52, titleW, 31, round, 18);
+    ctx.part('title', ['title'], () => fitText(ctx, card.title, 56, line, titleW, height > 1200 ? 104 : 84, round, 44));
+    ctx.part('details', ['group', 'show', 'date', 'era'], () => fitText(ctx, [card.group, card.show, card.date, card.era].filter(Boolean).join(', '), 58, line + 52, titleW, 31, round, 18));
 
     const angles = [-2, 2.2, -1.8, 1.5, -1.2];
-    ranked.forEach(({ member }, i) => {
-      const t = tiles[i];
+    card.tiles(({ member }, i, t) => {
       const { w, h } = t;
       const b = w * 0.04;
       const nameH = w * 0.206;
@@ -10153,11 +10561,11 @@
       ctx.restore();
       ctx.fillStyle = '#23345f';
       ctx.textAlign = 'center';
-      fitText(ctx, member.name, w / 2, h - nameH * 0.3, w - b * 4, nameH * 0.95, pen, 12);
+      ctx.part(`name:${member.id}`, ['name'], () => fitText(ctx, member.name, w / 2, h - nameH * 0.3, w - b * 4, nameH * 0.95, pen, 12));
 
       const score = card.scoreOf(member);
       if (score) {
-        drawHeart(ctx, score, w, 0, clamp(w * (i === 0 ? 0.29 : 0.35), 52, 170), pal.accent, round);
+        drawHeart(ctx, `score:${member.id}`, score, w, 0, clamp(w * (i === 0 ? 0.29 : 0.35), 52, 170), pal.accent, round);
       }
       ctx.restore();
     });
@@ -10168,19 +10576,22 @@
     if (card.average) {
       ctx.font = round(34);
       const w = ctx.measureText(card.average).width + 48;
-      roundRectPath(ctx, x, base - 42, w, 62, 18);
-      ctx.fillStyle = '#ffffff';
-      ctx.fill();
-      ctx.fillStyle = '#23345f';
-      ctx.fillText(card.average, x + 24, base);
+      const left = x;
+      ctx.part('average', ['average'], () => {
+        roundRectPath(ctx, left, base - 42, w, 62, 18);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+        ctx.fillStyle = '#23345f';
+        ctx.fillText(card.average, left + 24, base);
+      }, { x: left, y: base - 42, w, h: 62 });
       x += w + 24;
     }
     const lead = [card.mvp, ranked.length ? card.noteOf(ranked[0].member) : ''].filter(Boolean);
     const limit = tiles.length > 1 && tiles.length <= 4 ? tiles[tiles.length - 1].x - 24 : width - 58;
     ctx.fillStyle = pal.ink;
-    lead.forEach((l, i) => fitText(ctx, l, x, base - (lead.length > 1 ? 18 : 0) + i * 36, limit - x, 38, pen, 26));
+    lead.forEach((l, i) => ctx.part(l === card.mvp ? 'mvp' : `note:${ranked[0].member.id}`, [l === card.mvp ? 'mvp' : 'note'], () => fitText(ctx, l, x, base - (lead.length > 1 ? 18 : 0) + i * 36, limit - x, 38, pen, 26)));
     ctx.fillStyle = pal.sub;
-    fitText(ctx, card.credit, 58, height - 20, limit - 58, 19, round, 13);
+    ctx.part('credit', ['caption', 'handle'], () => fitText(ctx, card.credit, 58, height - 20, limit - 58, 19, round, 13));
   }
 
   function drawMusicShow(card) {
@@ -10195,26 +10606,26 @@
       ctx.fillStyle = fill;
       ctx.fill();
     };
-    if (ranked.length) card.photo(ranked[0].member, tiles[0]);
+    if (ranked.length) eachTile(ctx, settings, tiles.slice(0, 1), [ranked[0].member.id], (t) => card.photo(ranked[0].member, t));
     const k = hero / 830;
     poly([[0, 0], [560, 0], [330 - 20 * k, hero], [0, hero]], pal.bg);
     poly([[0, hero], [width, hero - slant], [width, height], [0, height]], pal.bg);
     poly([[0, hero - 14], [width, hero - slant - 14], [width, hero - slant + 4], [0, hero + 4]], pal.accent);
 
     ctx.fillStyle = pal.ink;
-    fitText(ctx, [card.show, card.era].filter(Boolean).join(', '), 52, 76, 420, 36, plain, 22);
-    fitText(ctx, card.date, 52, 116, 410, 36, plain, 22);
+    ctx.part('show', ['show', 'era'], () => fitText(ctx, [card.show, card.era].filter(Boolean).join(', '), 52, 76, 420, 36, plain, 22));
+    ctx.part('date', ['date'], () => fitText(ctx, card.date, 52, 116, 410, 36, plain, 22));
     let y = 226;
     if (card.group) {
-      fitText(ctx, card.group, 48, y, 420, 112 * clamp(k, 0.8, 1), strong, 46);
+      ctx.part('group', ['group'], () => fitText(ctx, card.group, 48, 226, 420, 112 * clamp(k, 0.8, 1), strong, 46));
       y += 104 * clamp(k, 0.8, 1);
     }
-    fitText(ctx, card.title, 48, y, 400, 112 * clamp(k, 0.8, 1), strong, 46);
+    ctx.part('title', ['title'], () => fitText(ctx, card.title, 48, y, 400, 112 * clamp(k, 0.8, 1), strong, 46));
 
     const top = ranked[0];
     if (top) {
       const base = hero - 92;
-      const place = top.place ? '1st' : ''; // Ties show in the ranking below
+      const place = top.place === 1 ? '1st' : ''; // Ties show in the ranking below
       let x = 52;
       if (place) {
         ctx.font = strong(42);
@@ -10225,20 +10636,19 @@
         x += w + 20;
       }
       ctx.fillStyle = pal.ink;
-      fitText(ctx, top.member.name, x, base, 335 - x, 72, strong, 30);
+      ctx.part(`name:${top.member.id}`, ['name'], () => fitText(ctx, top.member.name, x, base, 335 - x, 72, strong, 30));
       const score = card.scoreOf(top.member);
       if (score) {
         ctx.fillStyle = pal.score;
         const room = base - 66 - y;
         ctx.letterSpacing = '-6px';
-        fitText(ctx, score, 44, base - 70, 372, Math.min(320, room * 1.16), strong, 60);
+        ctx.part(`score:${top.member.id}`, ['score'], () => fitText(ctx, score, 44, base - 70, 372, Math.min(320, room * 1.16), strong, 60));
         ctx.letterSpacing = '0px';
       }
     }
 
-    ranked.slice(1).forEach(({ member, place }, i) => {
-      const r = rows[i];
-      const t = tiles[i + 1];
+    card.tiles(({ member, place }, i, t) => {
+      const r = rows[i - 1];
       const score = card.scoreOf(member);
       ctx.fillStyle = pal.ink;
       ctx.textAlign = 'right';
@@ -10264,11 +10674,11 @@
         scoreW = ctx.measureText(score).width + 14;
         ctx.textAlign = 'right';
         ctx.fillStyle = pal.ink;
-        ctx.fillText(score, right, r.y + rowH * 0.56);
+        ctx.part(`score:${member.id}`, ['score'], () => ctx.fillText(score, right, r.y + rowH * 0.56));
         ctx.textAlign = 'left';
       }
       ctx.fillStyle = pal.ink;
-      fitText(ctx, member.name, tx, r.y + rowH * 0.56, right - tx - scoreW, big * 0.78, plain, 14);
+      ctx.part(`name:${member.id}`, ['name'], () => fitText(ctx, member.name, tx, r.y + rowH * 0.56, right - tx - scoreW, big * 0.78, plain, 14));
       if (score) {
         const bh = clamp(rowH * 0.15, 6, 18);
         const by = r.y + rowH * 0.7;
@@ -10279,18 +10689,18 @@
         ctx.fillRect(tx, by, full * (normalizeScore(member.score) / 10), bh);
       } else {
         const note = card.noteOf(member);
-        if (note) fitText(ctx, note, tx, r.y + rowH * 0.86, right - tx, clamp(rowH * 0.2, 12, 22), plain, 11);
+        if (note) ctx.part(`note:${member.id}`, ['note'], () => fitText(ctx, note, tx, r.y + rowH * 0.86, right - tx, clamp(rowH * 0.2, 12, 22), plain, 11));
       }
-    });
+    }, 1);
 
     ctx.fillStyle = pal.ink;
     ctx.font = plain(27);
     const left = truncateText(ctx, [card.average, card.credit].filter(Boolean).join('   '), width * 0.55);
-    ctx.fillText(left, 52, height - 26);
+    ctx.part('credit', ['average', 'caption', 'handle'], () => ctx.fillText(left, 52, height - 26));
     const used = ctx.measureText(left).width;
     const note = top ? card.noteOf(top.member) : '';
     ctx.textAlign = 'right';
-    ctx.fillText(truncateText(ctx, note, width - 104 - used - 40), width - 52, height - 26);
+    if (note) ctx.part(`note:${top.member.id}`, ['note'], () => ctx.fillText(truncateText(ctx, note, width - 104 - used - 40), width - 52, height - 26));
     ctx.textAlign = 'left';
   }
 
@@ -10307,22 +10717,24 @@
     ctx.font = plainFont(size);
     const nameW = Math.max(0, Math.min(ctx.measureText(member.name).width, t.w - scoreW - pad * 2));
     const h = size * 1.55;
-    ctx.fillStyle = pal.label;
-    ctx.fillRect(t.x, t.y + t.h - h, scoreW + nameW + pad * 2, h);
-    const base = t.y + t.h - h * 0.27;
-    if (score) {
-      ctx.font = boldFont(size * 1.25);
-      ctx.fillStyle = pal.score;
-      ctx.fillText(score, t.x + pad, base);
-    }
-    ctx.fillStyle = pal.labelInk;
-    fitText(ctx, member.name, t.x + pad + scoreW, base, nameW + 1, size, plainFont, 11);
+    const box = { x: t.x, y: t.y + t.h - h, w: scoreW + nameW + pad * 2, h };
+    ctx.part(`name:${member.id}`, ['name', 'score'], () => {
+      ctx.fillStyle = pal.label;
+      ctx.fillRect(box.x, box.y, box.w, h);
+      const base = t.y + t.h - h * 0.27;
+      if (score) {
+        ctx.font = boldFont(size * 1.25);
+        ctx.fillStyle = pal.score;
+        ctx.fillText(score, t.x + pad, base);
+      }
+      ctx.fillStyle = pal.labelInk;
+      fitText(ctx, member.name, t.x + pad + scoreW, base, nameW + 1, size, plainFont, 11);
+    }, box);
   }
 
   function drawPhotoWall(card) {
     const { ctx, layout, ranked, pal } = card;
-    ranked.forEach(({ member }, i) => {
-      const t = layout.tiles[i];
+    card.tiles(({ member }, i, t) => {
       card.photo(member, t);
       drawPhotoLabel(card, member, t, clamp(t.w * 0.085, 20, 40));
     });
@@ -10332,9 +10744,9 @@
     ctx.textAlign = 'right';
     const right = truncateText(ctx, [[card.show, card.date].filter(Boolean).join(', '), card.credit].filter(Boolean).join('   '), 520);
     const rightW = ctx.measureText(right).width;
-    ctx.fillText(right, layout.width - 16, 34);
+    ctx.part('details', ['show', 'date', 'caption', 'handle'], () => ctx.fillText(right, layout.width - 16, 34));
     ctx.textAlign = 'left';
-    fitText(ctx, [card.group, card.title === card.group ? '' : card.title].filter(Boolean).join(' '), 16, 36, layout.width - 60 - rightW, 34, boldFont, 20);
+    ctx.part('title', ['group', 'title'], () => fitText(ctx, [card.group, card.title === card.group ? '' : card.title].filter(Boolean).join(' '), 16, 36, layout.width - 60 - rightW, 34, boldFont, 20));
   }
 
   function drawSolo(card) {
@@ -10342,7 +10754,7 @@
     const { width, height } = layout;
     if (!ranked.length) return;
     const { member } = ranked[0];
-    card.photo(member, layout.tiles[0]);
+    card.tiles((_, i, t) => card.photo(member, t));
     const shade = ctx.createLinearGradient(0, height - 330, 0, height);
     shade.addColorStop(0, 'rgba(0, 0, 0, 0)');
     shade.addColorStop(1, 'rgba(0, 0, 0, 0.72)');
@@ -10350,9 +10762,9 @@
     ctx.fillRect(0, height - 330, width, 330);
     ctx.fillStyle = '#ffffff';
     const meta = [card.group, card.title === card.group ? '' : card.title, card.show, card.date, card.credit].filter(Boolean).join('  ·  ');
-    fitText(ctx, meta, 40, height - 36, width - 80, 26, plainFont, 16);
+    ctx.part('details', ['group', 'title', 'show', 'date', 'caption', 'handle'], () => fitText(ctx, meta, 40, height - 36, width - 80, 26, plainFont, 16));
     const note = card.noteOf(member);
-    if (note) fitText(ctx, note, 40, height - 74, width - 80, 30, plainFont, 18);
+    if (note) ctx.part(`note:${member.id}`, ['note'], () => fitText(ctx, note, 40, height - 74, width - 80, 30, plainFont, 18));
     const base = height - (note ? 122 : 88);
     const score = card.scoreOf(member);
     let scoreW = 0;
@@ -10361,11 +10773,11 @@
       scoreW = ctx.measureText(score).width + 30;
       ctx.textAlign = 'right';
       ctx.fillStyle = pal.score;
-      ctx.fillText(score, width - 40, base);
+      ctx.part(`score:${member.id}`, ['score'], () => ctx.fillText(score, width - 40, base));
       ctx.textAlign = 'left';
     }
     ctx.fillStyle = '#ffffff';
-    fitText(ctx, member.name, 38, base, width - 78 - scoreW, 104, boldFont, 40);
+    ctx.part(`name:${member.id}`, ['name'], () => fitText(ctx, member.name, 38, base, width - 78 - scoreW, 104, boldFont, 40));
   }
 
   function drawFullFrames(card) {
@@ -10379,12 +10791,11 @@
     right.forEach((line, i) => {
       const text = truncateText(ctx, line, 420);
       rightW = Math.max(rightW, ctx.measureText(text).width);
-      ctx.fillText(text, width - 26, 48 + i * 32);
+      ctx.part(`line${i}`, i ? ['average', 'caption', 'handle'] : ['show', 'date', 'average', 'caption', 'handle'], () => ctx.fillText(text, width - 26, 48 + i * 32));
     });
     ctx.textAlign = 'left';
-    fitText(ctx, [card.group, card.title === card.group ? '' : card.title].filter(Boolean).join(' '), 24, 78, width - 80 - rightW, 72, boldFont, 32);
-    ranked.forEach(({ member }, i) => {
-      const t = layout.tiles[i];
+    ctx.part('title', ['group', 'title'], () => fitText(ctx, [card.group, card.title === card.group ? '' : card.title].filter(Boolean).join(' '), 24, 78, width - 80 - rightW, 72, boldFont, 32));
+    card.tiles(({ member }, i, t) => {
       card.frame(member, t);
       const size = t.w > 700 ? 40 : 26;
       drawPhotoLabel(card, member, t, size);
@@ -10393,10 +10804,12 @@
       ctx.font = plainFont(size * 0.62);
       const text = truncateText(ctx, note, t.w * 0.45);
       const w = ctx.measureText(text).width + 20;
-      ctx.fillStyle = pal.label;
-      ctx.fillRect(t.x + t.w - w, t.y + t.h - size, w, size);
-      ctx.fillStyle = pal.labelInk;
-      ctx.fillText(text, t.x + t.w - w + 10, t.y + t.h - size * 0.3);
+      ctx.part(`note:${member.id}`, ['note'], () => {
+        ctx.fillStyle = pal.label;
+        ctx.fillRect(t.x + t.w - w, t.y + t.h - size, w, size);
+        ctx.fillStyle = pal.labelInk;
+        ctx.fillText(text, t.x + t.w - w + 10, t.y + t.h - size * 0.3);
+      }, { x: t.x + t.w - w, y: t.y + t.h - size, w, h: size });
     });
   }
 
@@ -10413,12 +10826,11 @@
       ctx.font = text(i ? 400 : 700)(20);
       const t = truncateText(ctx, line, 470);
       rightW = Math.max(rightW, ctx.measureText(t).width);
-      ctx.fillText(t, width - 24, 50 + i * 30);
+      ctx.part(`line${i}`, i ? ['average', 'mvp', 'caption', 'handle'] : ['group', 'show', 'date', 'average', 'mvp', 'caption', 'handle'], () => ctx.fillText(t, width - 24, 50 + i * 30));
     });
     ctx.textAlign = 'left';
-    fitText(ctx, card.title, 20, top - 28, width - 70 - rightW, 94, display, 44);
-    ranked.forEach(({ member }, i) => {
-      const t = layout.tiles[i];
+    ctx.part('title', ['title'], () => fitText(ctx, card.title, 20, top - 28, width - 70 - rightW, 94, display, 44));
+    card.tiles(({ member }, i, t) => {
       card.photo(member, t);
       const score = card.scoreOf(member);
       const x = t.x + 14;
@@ -10426,18 +10838,19 @@
       let used = 0;
       if (score) {
         ctx.fillStyle = stats.mvpIds.includes(member.id) ? pal.accent : pal.ink;
-        const px = fitText(ctx, score, x, base, t.w * 0.45, 48, display, 24);
+        const px = fitSize(ctx, score, t.w * 0.45, 48, display, 24);
         ctx.font = display(px);
+        ctx.part(`score:${member.id}`, ['score'], () => ctx.fillText(truncateText(ctx, score, t.w * 0.45), x, base));
         used = ctx.measureText(score).width + 12;
       }
       ctx.fillStyle = pal.ink;
-      fitText(ctx, member.name, x + used, base, t.w - used - 22, 24, text(700), 12);
+      ctx.part(`name:${member.id}`, ['name'], () => fitText(ctx, member.name, x + used, base, t.w - used - 22, 24, text(700), 12));
     });
   }
 
   function drawPhotocardsBig(card) {
     const { ctx, layout, ranked, pal, settings } = card;
-    const { width, tiles } = layout;
+    const { width } = layout;
     const round = (px) => `400 ${px}px "KFR Jua", ${FONT_STACK}`;
     const pen = (px) => `400 ${px}px "KFR Pen", ${FONT_STACK}`;
     const b = BIG_CARD_BORDER;
@@ -10447,12 +10860,11 @@
     const side = truncateText(ctx, [card.title === card.group ? '' : card.group, card.show, card.date].filter(Boolean).join(', '), 480);
     const low = truncateText(ctx, [card.average, card.mvp, card.credit].filter(Boolean).join('   '), 480);
     const sideW = Math.max(ctx.measureText(side).width, ctx.measureText(low).width);
-    ctx.fillText(side, width - 26, low ? 42 : 58);
-    ctx.fillText(low, width - 26, 74);
+    ctx.part('details', ['group', 'show', 'date'], () => ctx.fillText(side, width - 26, low ? 42 : 58));
+    ctx.part('credit', ['average', 'mvp', 'caption', 'handle'], () => ctx.fillText(low, width - 26, 74));
     ctx.textAlign = 'left';
-    fitText(ctx, card.title, 26, 70, width - 80 - sideW, 64, round, 32);
-    ranked.forEach(({ member }, i) => {
-      const t = tiles[i];
+    ctx.part('title', ['title'], () => fitText(ctx, card.title, 26, 70, width - 80 - sideW, 64, round, 32));
+    card.tiles(({ member }, i, t) => {
       ctx.save();
       ctx.translate(t.x, t.y);
       roundRectPath(ctx, 0, 0, t.w, t.h, 18);
@@ -10466,9 +10878,9 @@
       ctx.restore();
       ctx.fillStyle = '#23345f';
       ctx.textAlign = 'center';
-      fitText(ctx, member.name, t.w / 2, t.h - 13, t.w - 30, 44, pen, 16);
+      ctx.part(`name:${member.id}`, ['name'], () => fitText(ctx, member.name, t.w / 2, t.h - 13, t.w - 30, 44, pen, 16));
       const score = card.scoreOf(member);
-      if (score) drawHeart(ctx, score, t.w - 4, 6, clamp(t.w * 0.24, 62, 120), pal.accent, round);
+      if (score) drawHeart(ctx, `score:${member.id}`, score, t.w - 4, 6, clamp(t.w * 0.24, 62, 120), pal.accent, round);
       ctx.restore();
     });
     ctx.textAlign = 'left';
@@ -10476,7 +10888,7 @@
 
   function drawMusicShowBig(card) {
     const { ctx, layout, ranked, pal } = card;
-    const { width, top, caption, heroCaption, tiles } = layout;
+    const { width, caption, heroCaption } = layout;
     ctx.fillStyle = pal.ink;
     ctx.font = plainFont(26);
     ctx.textAlign = 'right';
@@ -10485,12 +10897,11 @@
     lines.forEach((line, i) => {
       const t = truncateText(ctx, line, 420);
       rightW = Math.max(rightW, ctx.measureText(t).width);
-      ctx.fillText(t, width - 28, 48 + i * 34);
+      ctx.part(`line${i}`, i ? ['average', 'caption', 'handle'] : ['show', 'date', 'average', 'caption', 'handle'], () => ctx.fillText(t, width - 28, 48 + i * 34));
     });
     ctx.textAlign = 'left';
-    fitText(ctx, [card.group, card.title === card.group ? '' : card.title].filter(Boolean).join(' '), 26, 80, width - 90 - rightW, 78, boldFont, 34);
-    ranked.forEach(({ member, place }, i) => {
-      const t = tiles[i];
+    ctx.part('title', ['group', 'title'], () => fitText(ctx, [card.group, card.title === card.group ? '' : card.title].filter(Boolean).join(' '), 26, 80, width - 90 - rightW, 78, boldFont, 34));
+    card.tiles(({ member, place }, i, t) => {
       card.photo(member, t);
       const score = card.scoreOf(member);
       if (i === 0) {
@@ -10504,11 +10915,11 @@
           scoreW = ctx.measureText(score).width + 26;
           ctx.textAlign = 'right';
           ctx.fillStyle = pal.score;
-          ctx.fillText(score, t.x + t.w - 18, base + 8);
+          ctx.part(`score:${member.id}`, ['score'], () => ctx.fillText(score, t.x + t.w - 18, base + 8));
           ctx.textAlign = 'left';
         }
         ctx.fillStyle = pal.ink;
-        fitText(ctx, member.name, 26, base, t.w - scoreW - 50, 86, boldFont, 32);
+        ctx.part(`name:${member.id}`, ['name'], () => fitText(ctx, member.name, t.x + 26, base, t.w - scoreW - 50, 86, boldFont, 32));
         return;
       }
       const base = t.y + t.h + caption - 12;
@@ -10526,10 +10937,10 @@
         ctx.font = boldFont(size);
         scoreW = ctx.measureText(score).width + 10;
         ctx.textAlign = 'right';
-        ctx.fillText(score, t.x + t.w - 8, base);
+        ctx.part(`score:${member.id}`, ['score'], () => ctx.fillText(score, t.x + t.w - 8, base));
         ctx.textAlign = 'left';
       }
-      fitText(ctx, member.name, x, base, t.x + t.w - 8 - scoreW - x, size * 0.9, plainFont, 11);
+      ctx.part(`name:${member.id}`, ['name'], () => fitText(ctx, member.name, x, base, t.x + t.w - 8 - scoreW - x, size * 0.9, plainFont, 11));
     });
   }
 
@@ -10760,10 +11171,10 @@
     const canvas = document.createElement('canvas');
     canvas.width = width * scale;
     canvas.height = height * scale;
-    canvas.spots = [];
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Tier List Canvas 2D context unavailable.');
     ctx.scale(scale, scale);
+    wireCanvas(ctx, settings);
 
     const bgGrad = ctx.createLinearGradient(0, 0, width, height);
     theme.bg.forEach((color, i) => bgGrad.addColorStop(i / 2, color));
@@ -10817,7 +11228,7 @@
     ctx.textBaseline = 'top';
     ctx.fillStyle = theme.text;
     ctx.font = `800 36px ${FONT_STACK}`;
-    ctx.fillText(truncateText(ctx, headerMain, width - padX * 2 - avgMeasure), padX, margin + 4);
+    ctx.part('title', ['group', 'title'], () => ctx.fillText(truncateText(ctx, headerMain, width - padX * 2 - avgMeasure), padX, margin + 4));
 
     const subParts = [];
     if (session.meta && session.meta.show) subParts.push(session.meta.show);
@@ -10836,23 +11247,23 @@
     ctx.font = `500 19px ${FONT_STACK}`;
     const truncSub = truncateText(ctx, subText, maxSubW);
     ctx.fillStyle = theme.sub;
-    ctx.fillText(truncSub, padX, margin + 48);
+    ctx.part('details', ['show', 'date'], () => ctx.fillText(truncSub, padX, margin + 48));
     if (eraBadge && eraW > 0) {
       const bx = padX + ctx.measureText(truncSub).width + 10;
       const by = margin + 45;
-      roundRectPath(ctx, bx, by, eraW, 24, 999);
-      ctx.fillStyle = theme.pill;
-      ctx.fill();
-      ctx.lineWidth = 1.5;
-      ctx.strokeStyle = theme.accent;
-      ctx.stroke();
-      ctx.fillStyle = theme.text;
-      ctx.font = `700 14px ${FONT_STACK}`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(truncateText(ctx, eraBadge, eraW - 16), bx + eraW / 2, by + 13);
-      ctx.textAlign = 'left';
-      ctx.textBaseline = 'top';
+      ctx.part('era', ['era'], () => {
+        roundRectPath(ctx, bx, by, eraW, 24, 999);
+        ctx.fillStyle = theme.pill;
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = theme.accent;
+        ctx.stroke();
+        ctx.fillStyle = theme.text;
+        ctx.font = `700 14px ${FONT_STACK}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(truncateText(ctx, eraBadge, eraW - 16), bx + eraW / 2, by + 13);
+      }, { x: bx, y: by, w: eraW, h: 24 });
     }
 
     if (showAverage) {
@@ -10861,18 +11272,19 @@
       const pillH = 42;
       const pillX = width - padX - pillW;
       const pillY = margin + 16;
-      roundRectPath(ctx, pillX, pillY, pillW, pillH, 999);
-      ctx.fillStyle = theme.pill;
-      ctx.fill();
-      ctx.lineWidth = 2;
-      ctx.strokeStyle = theme.accent;
-      ctx.stroke();
-      ctx.fillStyle = theme.text;
-      ctx.font = `700 20px ${FONT_STACK}`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(avgText, pillX + pillW / 2, pillY + pillH / 2 + 1);
-      ctx.textAlign = 'left';
+      ctx.part('average', ['average'], () => {
+        roundRectPath(ctx, pillX, pillY, pillW, pillH, 999);
+        ctx.fillStyle = theme.pill;
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = theme.accent;
+        ctx.stroke();
+        ctx.fillStyle = theme.text;
+        ctx.font = `700 20px ${FONT_STACK}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(avgText, pillX + pillW / 2, pillY + pillH / 2 + 1);
+      }, { x: pillX, y: pillY, w: pillW, h: pillH });
     }
 
     const pictures = await loadCardPictures(session, visibleMembers.map((m) => m.id), settings, small);
@@ -10884,6 +11296,7 @@
       const rh = rowHeights[ti];
       const tc = tierColors[key];
       const items = buckets[key];
+      ctx.canvas.rows.push({ tier: key, y: curY / height, h: rh / height });
 
       // Row container
       roundRectPath(ctx, margin, curY, width - margin * 2, rh, 14);
@@ -10921,7 +11334,7 @@
           ctx.save();
           roundRectPath(ctx, tx, ty, tileW, tileH, 12);
           ctx.clip();
-          if (!drawPictures(ctx, pictures.get(m.id), { x: tx, y: ty, w: tileW, h: tileH }, settings, m.id, canvas.spots)) {
+          if (!drawPictures(ctx, pictures.get(m.id), { x: tx, y: ty, w: tileW, h: tileH }, settings, m.id)) {
             ctx.fillStyle = theme.empty;
             ctx.fillRect(tx, ty, tileW, tileH);
             ctx.fillStyle = '#52525b';
@@ -10939,21 +11352,22 @@
           ctx.fillRect(tx, ty + tileH - 70, tileW, 70);
 
           if (settings.showScores && typeof m.score === 'number' && Number.isFinite(m.score)) {
-            roundRectPath(ctx, tx + tileW - 58, ty + 8, 50, 30, 8);
-            ctx.fillStyle = key === 'S' ? 'rgba(245, 158, 11, 0.94)' : 'rgba(15, 23, 42, 0.85)';
-            ctx.fill();
-            ctx.fillStyle = key === 'S' ? '#18181b' : '#f8fafc';
-            ctx.font = `800 16px ${FONT_STACK}`;
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(m.score.toFixed(1), tx + tileW - 33, ty + 24);
-            ctx.textAlign = 'left';
+            ctx.part(`score:${m.id}`, ['score'], () => {
+              roundRectPath(ctx, tx + tileW - 58, ty + 8, 50, 30, 8);
+              ctx.fillStyle = key === 'S' ? 'rgba(245, 158, 11, 0.94)' : 'rgba(15, 23, 42, 0.85)';
+              ctx.fill();
+              ctx.fillStyle = key === 'S' ? '#18181b' : '#f8fafc';
+              ctx.font = `800 16px ${FONT_STACK}`;
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              ctx.fillText(m.score.toFixed(1), tx + tileW - 33, ty + 24);
+            }, { x: tx + tileW - 58, y: ty + 8, w: 50, h: 30 });
           }
 
           ctx.fillStyle = '#ffffff';
           ctx.font = `700 20px ${FONT_STACK}`;
           ctx.textBaseline = 'bottom';
-          ctx.fillText(truncateText(ctx, m.name || '', tileW - 18), tx + 9, ty + tileH - 9);
+          ctx.part(`name:${m.id}`, ['name'], () => ctx.fillText(truncateText(ctx, m.name || '', tileW - 18), tx + 9, ty + tileH - 9));
           ctx.restore();
 
           roundRectPath(ctx, tx + 1, ty + 1, tileW - 2, tileH - 2, 12);
@@ -10989,13 +11403,13 @@
 
     ctx.fillStyle = theme.sub;
     ctx.font = `500 18px ${FONT_STACK}`;
-    ctx.fillText(truncateText(ctx, leftLabel, width - padX * 2 - mvpMaxW - 20), padX, fCenterY);
+    ctx.part('credit', ['caption', 'handle', 'video'], () => ctx.fillText(truncateText(ctx, leftLabel, width - padX * 2 - mvpMaxW - 20), padX, fCenterY));
 
     if (showMvp) {
       ctx.fillStyle = theme.mvp;
       ctx.font = `700 18px ${FONT_STACK}`;
       ctx.textAlign = 'right';
-      ctx.fillText(truncateText(ctx, mvpLabel, mvpMaxW), width - padX, fCenterY);
+      ctx.part('mvp', ['mvp'], () => ctx.fillText(truncateText(ctx, mvpLabel, mvpMaxW), width - padX, fCenterY));
       ctx.textAlign = 'left';
     }
 
@@ -11011,6 +11425,7 @@
       ctx.restore();
     }
 
+    await drawExtras(ctx, session, settings, width, height, theme.text, small);
     return canvas;
   }
 
@@ -11679,8 +12094,14 @@
 
   const versionInUse = (v) => Object.entries(v.values).every(([k, value]) => sameValue(settings[k], value));
 
+  // Card options belong to the settings, but Undo covers them too
   function setCard(patch) {
-    patchSettings(patch);
+    edit('card options', () => patchSettings(patch));
+    renderActiveTab();
+  }
+
+  function setVersions(setups) {
+    patchSettings({ setups });
     renderActiveTab();
   }
 
@@ -11703,12 +12124,14 @@
 
   // --- Drawing ---
   const groupNameOf = (s) => (getRosterById(s.groupId) || {}).name || '';
-  const isEachCard = () => settings.cardEach || settings.cardLayout === 'solo';
+  const isEachCard = () => isEachLayout(settings);
+  const withEdits = (values) => ({ ...values, edits: session.cardEdits });
 
   // The members a card shows, in its order
   function cardPeople() {
-    const members = memberIds().map((id) => ({ ...session.members[id], id })).filter((m) => settings.includeMissing || m.frameId);
-    return lookOrder(settings, members).map((x) => x.member.id);
+    const shown = stageForCard(session);
+    const members = shown.order.map((id) => ({ ...shown.members[id], id })).filter((m) => settings.includeMissing || m.frameId);
+    return lookOrder(withEdits(settings), members).map((x) => x.member.id);
   }
 
   function cardMember() {
@@ -11718,11 +12141,12 @@
 
   // `soloId` draws a card about one member
   function paintCard(values, { scale = 1, small = false, soloId = '' } = {}) {
-    let shown = session;
-    if (soloId) shown = { ...session, order: [soloId] };
-    const name = groupNameOf(session);
-    if (isLookLayout(values.cardLayout)) return renderLookCard(shown, values, name, { scale, small, soloId });
-    return (values.cardLayout === 'tierlist' ? renderTierListCard : renderCard)(shown, values, name, { scale, small });
+    const shown = stageForCard(session);
+    if (soloId) shown.order = [soloId];
+    const name = session.cardEdits.words.group ?? groupNameOf(session);
+    const how = withEdits(values);
+    if (isLookLayout(values.cardLayout)) return renderLookCard(shown, how, name, { scale, small, soloId });
+    return (values.cardLayout === 'tierlist' ? renderTierListCard : renderCard)(shown, how, name, { scale, small });
   }
 
   // Small cards twice as sharp as the social networks show them, unless that would be huge
@@ -11812,71 +12236,18 @@
       previewCanvas = canvas;
       canvas.setAttribute('role', 'img');
       canvas.setAttribute('aria-label', 'The card');
-      const frame = h('div', { className: 'sheet', style: { '--w': canvas.width, '--h': canvas.height } }, canvas, canvas.spots.map(spotButton));
+      const frame = h('div', { className: `sheet ${isFree() ? 'is-free' : ''}`, style: { '--w': canvas.width, '--h': canvas.height } }, canvas, cardOverlay(canvas));
       if (dragging && box.firstChild) box.querySelector('canvas').replaceWith(canvas);
-      else box.replaceChildren(frame);
+      else {
+        box.replaceChildren(frame);
+        placePop();
+      }
       const label = screenEl.querySelector('.size-note');
       const scale = savedScale();
       if (label) label.textContent = `${Math.round(canvas.width * scale)} × ${Math.round(canvas.height * scale)} pixels`;
     } catch (err) {
       logStatus(`The card could not be drawn: ${err.message}`, 'err');
     }
-  }
-
-  const sameSpot = (a, b) => Boolean(a && b && a.place === b.place && a.i === b.i);
-
-  function spotButton(spot) {
-    const b = h('button', {
-      className: `spot ${sameSpot(view.spot, spot) ? 'sel' : ''}`,
-      'aria-label': `${placeName(spot.place)}, picture ${spot.i + 1}. Click to change it, drag to move it`,
-      style: { left: `${spot.x * 100}%`, top: `${spot.y * 100}%`, width: `${spot.w * 100}%`, height: `${spot.h * 100}%` },
-    });
-    const pick = () => {
-      view.spot = sameSpot(view.spot, spot) ? null : { place: spot.place, i: spot.i };
-      renderActiveTab();
-    };
-    b.addEventListener('click', (e) => { if (e.detail === 0) pick(); }); // From the keyboard. The mouse is handled below.
-    b.addEventListener('pointerdown', (e) => {
-      if (e.button) return;
-      e.preventDefault();
-      b.setPointerCapture(e.pointerId);
-      const start = { x: e.clientX, y: e.clientY };
-      const list = allPictures();
-      const crop = normalizeCrop(pictureCrop(session, spot.id, list));
-      const box = b.getBoundingClientRect();
-      const move = (ev) => {
-        const dx = ev.clientX - start.x;
-        const dy = ev.clientY - start.y;
-        if (!dragging && Math.hypot(dx, dy) < 4) return;
-        dragging = true;
-        // The picture follows the pointer exactly
-        const sr = sourceRect(16, 9, spot.shape, crop);
-        const cx = sr.sx / 16 + sr.sw / 32;
-        const cy = sr.sy / 9 + sr.sh / 18;
-        const fx = clamp(cx - (dx / box.width) * (sr.sw / 16), 0, 1);
-        const fy = clamp(cy - (dy / box.height) * (sr.sh / 9), 0, 1);
-        edit(`moving a picture of ${placeName(spot.place)}`, (s) => setPictureCrop(s, spot.id, { ...crop, fx, fy }), `move:${spot.id}:${start.x}:${start.y}`);
-        refreshPreview(true);
-      };
-      const stop = () => {
-        b.removeEventListener('pointermove', move);
-        b.removeEventListener('pointerup', stop);
-        b.removeEventListener('pointercancel', stop);
-        if (!dragging) pick();
-        else {
-          dragging = false;
-          renderActiveTab();
-        }
-      };
-      b.addEventListener('pointermove', move);
-      b.addEventListener('pointerup', stop);
-      b.addEventListener('pointercancel', stop);
-    });
-    b.addEventListener('wheel', (e) => {
-      e.preventDefault();
-      zoomPicture(spot.id, e.deltaY < 0 ? 1.08 : 1 / 1.08);
-    }, { passive: false });
-    return b;
   }
 
   function zoomPicture(id, by) {
@@ -11887,8 +12258,7 @@
 
   // The pictures now on the card for one member or the group
   function picturesOnCard(place) {
-    const count = place === GROUP_PILE || settings.cardArrange === 'one' ? 1 : settings.cardPictures;
-    return cardPictures(session, place, count, allPictures(), isBlurryPicture);
+    return cardPictures(session, place, howFor(withEdits(settings), place).count, allPictures(), isBlurryPicture);
   }
 
   function useOnCard(id) {
@@ -11908,34 +12278,12 @@
 
   function resetPicture() {
     const { place, i } = view.spot;
-    edit('picture position', (s) => setPictureCrop(s, picturesOnCard(place)[i], null));
+    const id = picturesOnCard(place)[i];
+    edit('picture position', (s) => {
+      setPictureCrop(s, id, null);
+      delete s.cardEdits.fix[id];
+    });
     renderActiveTab();
-  }
-
-  function spotPanel() {
-    const { place, i } = view.spot;
-    const shown = picturesOnCard(place);
-    const own = ownPictures(place);
-    if (i >= shown.length) {
-      view.spot = null;
-      return null;
-    }
-    return h('div', {},
-      h('div', { className: 'row' },
-        h('h2', { text: `${placeName(place)}, picture ${i + 1}` }),
-        h('button', { className: 'push', text: 'Done', on: { click: () => { view.spot = null; renderActiveTab(); } } })),
-      h('div', { className: 'swap', 'data-scroll': `swap-${place}` }, own.map((p) => {
-        const at = shown.indexOf(p.id);
-        return h('button', {
-          className: `${at >= 0 ? 'on' : ''} ${at === i ? 'cur' : ''}`,
-          'aria-label': at >= 0 ? `Picture ${at + 1} on the card. Trade places` : 'Use this picture',
-          on: { click: () => useOnCard(p.id) },
-        }, h('img', { alt: '', src: thumbOf(p.id), style: cropStyle(pictureCrop(session, p.id, own), 4 / 3) }), at >= 0 && h('i', { text: at + 1 }));
-      })),
-      h('div', { className: 'row' },
-        h('button', { text: 'Zoom in', on: { click: () => zoomPicture(shown[i], 1.15) } }),
-        h('button', { text: 'Zoom out', on: { click: () => zoomPicture(shown[i], 1 / 1.15) } }),
-        h('button', { className: 'flat', text: 'Reset', title: 'Back to the middle, without zoom', on: { click: resetPicture } })));
   }
 
   // --- The versions, drawn from the thumbnails ---
@@ -11945,7 +12293,7 @@
     const slot = h('span', { className: 'mini' });
     const old = smallCards.get(v.name);
     const values = { ...settings, ...v.values };
-    const what = stableText([session.videoId, values, session.members, session.stars, session.crops, session.sorted.length, session.meta, session.order, cardMember()]);
+    const what = stableText([session.videoId, values, session.members, session.stars, session.crops, session.sorted.length, session.meta, session.order, session.cardEdits, cardMember()]);
     if (old) slot.append(old.canvas);
     if (!old || old.key !== what) miniQueue.push({ slot, v, values, what });
     const inUse = versionInUse(v);
@@ -11953,7 +12301,7 @@
     if (!v.own) return button;
     return h('div', { className: 'own' }, button, h('button', {
       className: 'flat', text: '×', 'aria-label': `Delete the version ${v.name}`,
-      on: { click: (e) => armInlineConfirm(`version-${v.name}`, e.currentTarget, 'Delete?', () => setCard({ setups: settings.setups.filter((x) => x.name !== v.name) })) },
+      on: { click: (e) => armInlineConfirm(`version-${v.name}`, e.currentTarget, 'Delete?', () => setVersions(settings.setups.filter((x) => x.name !== v.name))) },
     }));
   }
 
@@ -11988,7 +12336,7 @@
       showDrawerToast(`Delete a saved version first. ${MAX_SETUPS} is the most.`, 'warn');
       return;
     }
-    setCard({ setups: [...others, { name, values }] });
+    setVersions([...others, { name, values }]);
     showDrawerToast(`Saved the version “${name}”`, 'info');
   }
 
@@ -12005,7 +12353,8 @@
     input.value = settings[settingKey] || '';
     let timer = null;
     input.addEventListener('input', () => {
-      patchSettings({ [settingKey]: settingKey === 'cardEraBadge' ? normalizeEraBadge(input.value) : input.value.slice(0, max) });
+      const value = settingKey === 'cardEraBadge' ? normalizeEraBadge(input.value) : input.value.slice(0, max);
+      edit(label.toLowerCase(), () => patchSettings({ [settingKey]: value }), `text:${settingKey}`);
       if (timer !== null) cancelTimer(timer);
       timer = trackTimeout(() => { if (session && activeTab === 'card') refreshPreview(); }, 200);
     });
@@ -12023,7 +12372,14 @@
     const hasGroup = allPictures().some((p) => p.to === GROUP_PILE);
     const canGroup = hasGroup && !each && hasGroupBand(layout, settings.photoSize === 'big', shape);
     const toggle = (name, label, props) => toggleRow(label, settings[name], () => setCard({ [name]: !settings[name] }), props);
-    const select = (name, label) => makeSelect(name, label, renderActiveTab);
+    const select = (name, label) => {
+      const pick = h('select', { 'aria-label': label }, SETTING_OPTIONS[name].map(([v, text]) => new Option(text, String(v))));
+      pick.value = String(settings[name]);
+      pick.addEventListener('change', () => setCard({ [name]: SETTING_OPTIONS[name][pick.selectedIndex][0] }));
+      return h('label', { className: 'field' }, label, pick);
+    };
+    const number = (name, label, step, opts) => slider(label, settings[name], [...CARD_NUMBERS[name], step], (v) => edit('spacing', () => patchSettings({ [name]: v }), `number:${name}`), { reset: 0, ...opts });
+    const own = (name, label, fallback) => colorField(label, settings[name], fallback, (v, once) => edit('colors', () => patchSettings({ [name]: v }), once), `color:${name}`);
 
     const versions = h('div', { className: 'vers', 'data-scroll': 'versions', 'aria-label': 'Versions' },
       [...CARD_VERSIONS, ...ownVersions()].map(versionButton),
@@ -12050,17 +12406,20 @@
       h('div', { className: 'seg', role: 'group', 'aria-label': 'Scores as' }, [['score', 'Numbers'], ['tier', 'Letters']].map(([id, label]) => pressable(label, settings.ratingMode === id, () => setCard({ ratingMode: id })))),
       textField('cardFooter', 'Caption', 80, 'Best stage of the era'), textField('cardEraBadge', 'Badge', 24, 'Comeback, Encore, Tour'), textField('handle', 'Your handle', 40, '@name'),
     ];
+    const pal = lookPalette(layout, null);
     const colors = [
       hasSizes && select('lookColors', 'Colors'),
+      isLook && own('cardBack', 'Background', pal.bg),
+      isLook && own('cardInk', 'Text', pal.ink),
+      isLook && own('cardMark', 'Accent', pal.accent),
       !isLook && select('cardTheme', 'Color'),
       !isLook && settings.cardTheme === 'custom' && h('div', { className: 'row' }, [['customThemeBg', 'Background'], ['customThemeAccent', 'Accent']].map(([k, label]) => {
         const input = h('input', { type: 'color', value: settings[k], 'aria-label': label });
-        input.addEventListener('input', () => { patchSettings({ [k]: input.value }); refreshPreview(true); });
+        input.addEventListener('input', () => { edit('colors', () => patchSettings({ [k]: input.value }), `color:${k}`); refreshPreview(true); });
         input.addEventListener('change', () => renderActiveTab());
         return h('label', { className: 'row' }, input, label);
       })),
-      layout === 'grid' && select('cardColumns', 'Columns'),
-      layout === 'grid' && h('label', { className: 'field' }, 'Frame', (() => {
+      !isLook && h('label', { className: 'field' }, 'Frame', (() => {
         const pick = h('select', { 'aria-label': 'Frame' }, [['none', 'None'], ['thin', 'Thin line'], ['double', 'Double line'], ['glow', 'Soft glow']].map(([v, t]) => new Option(t, v)));
         pick.value = settings.cardAccentFrame;
         pick.addEventListener('change', () => setCard({ cardAccentFrame: pick.value }));
@@ -12068,9 +12427,21 @@
       })()),
       !isLook && settings.handle && toggle('cardWatermark', 'Faint handle across the card'),
     ].filter(Boolean);
+    const spacing = [
+      layout !== 'tierlist' && number('cardGap', 'Space', 1, { show: (v) => v || 'Usual' }),
+      number('cardRound', 'Corners', 1, { show: (v) => v || 'Usual' }),
+      count > 1 && ['main', 'film'].includes(settings.cardArrange) && slider('Main picture', settings.cardShare || (settings.cardArrange === 'film' ? 70 : 67), [40, 85, 1], (v) => edit('spacing', () => patchSettings({ cardShare: v }), 'number:cardShare'), { show: (v) => `${v}%`, reset: 0 }),
+      layout === 'grid' && select('cardColumns', 'Columns'),
+    ].filter(Boolean);
 
+    const byScore = RANKED_LAYOUTS.includes(layout);
+    const ordered = session.cardEdits.order.length
+      ? h('button', { text: byScore ? 'Back to the order of the scores' : 'Back to the usual order', on: { click: () => { editCard('usual order', (e) => { e.order = []; }); renderActiveTab(); } } })
+      : h('p', { className: 'sub', text: layout === 'tierlist' ? 'The rows go by score. Your order counts inside a row.' : byScore ? 'This card goes by score until you change the order.' : 'Drag the names, or drag pictures on the card.' });
+    const panel = view.spot && spotPanel();
+    if (view.spot && !panel && !['part', 'extra'].includes(view.spot.kind)) view.spot = null;
     const side = h('aside', { className: 'opts', 'data-scroll': 'options' },
-      (view.spot && spotPanel()) || h('p', { className: 'sub', text: 'Click a picture on the card to change it. Drag it to move it, scroll to zoom.' }),
+      panel, hiddenList(),
       h('div', {}, h('h3', { text: 'Pictures of each member' }), arrange,
         h('div', { className: 'seg', role: 'group', 'aria-label': 'How many' }, [1, 2, 3, 4, 5].map((n) => pressable(String(n), count === n, () => setCardCount(n))))),
       h('div', {}, h('h3', { text: 'Look' }),
@@ -12089,26 +12460,35 @@
         h('button', { className: 'push', text: `Save all ${people.length}`, on: { click: saveEveryCard } })),
       fold('details', 'Text on the card', details),
       colors.length > 0 && fold('colors', 'Colors', colors),
-      fold('order', 'Order of members', orderList(), RANKED_LAYOUTS.includes(layout) || layout === 'tierlist' ? h('p', { className: 'sub', text: 'This card goes by score, so your order only settles ties.' }) : ''),
+      fold('spacing', 'Spacing and corners', spacing),
+      fold('order', 'Order of members', orderList(), ordered),
       fold('more', 'More', h('button', { text: 'Copy as text', on: { click: copyCardText } }), h('button', { text: 'Save scores and links (JSON)', on: { click: saveStageData } }), renderFolderRow(token)),
       h('div', { className: 'finals' },
         h('span', { className: 'sub size-note' }),
         h('button', { className: 'go', on: { click: copyCard } }, 'Copy picture ', key('Enter')),
         h('button', { on: { click: saveCard } }, 'Save PNG ', key('S'))));
 
+    const mid = h('div', { className: 'mid' }, cardTools());
     const box = h('div', { className: `prev ${layout === 'frames' ? 'is-tall' : ''}` });
     // Keep the old picture until the new one is ready, so nothing flashes
     const before = screenEl.querySelector('.prev .sheet');
     if (before) box.append(before);
-    screenEl.replaceChildren(h('section', { className: 'cardv' }, versions, box, side));
+    mid.append(box);
+    screenEl.replaceChildren(h('section', { className: 'cardv' }, versions, mid, side));
     refreshPreview();
     drawMinis();
   }
 
   function orderList() {
-    const list = h('div', { className: 'order' }, memberIds().map((id) => h('div', { data: { id }, style: { '--c': placeColor(id) } }, h('span', { text: placeName(id) }))));
-    makeSortable(list, (ids) => {
-      edit('order of members', (s) => { s.order = reorderIds(s.order, ids); });
+    const { people, order } = session.cardEdits;
+    const ids = [...new Set([...order.length ? order : cardPeople(), ...memberIds()])];
+    const list = h('div', { className: 'order' }, ids.map((id) => {
+      const off = Boolean(people[id] && people[id].hide);
+      return h('div', { className: off ? 'off' : '', data: { id }, style: { '--c': placeColor(id) } }, h('span', { text: placeName(id) }),
+        h('button', { className: 'flat', text: off ? 'Show' : 'Hide', 'aria-label': `${off ? 'Show' : 'Hide'} ${placeName(id)}`, on: { click: () => hideMember(id, !off) } }));
+    }));
+    makeSortable(list, (next) => {
+      editCard('order of members', (e) => { e.order = next; });
       renderActiveTab();
     });
     return list;
@@ -12117,20 +12497,26 @@
   function cardKeys() {
     const undo = ['Z', 'Undo', () => timeTravel(true)];
     const copy = ['Enter', 'Copy picture', copyCard];
-    if (view.spot) return [['← →', 'Try other pictures'], ['Drag', 'Move'], ['Scroll', 'Zoom'], ['Esc', 'Done', escapeFrom()], undo, copy];
-    return [['← →', isEachCard() ? 'Members' : 'Versions'], ['1 to 5', 'Pictures each'], ['Click', 'Change a picture'], ['T', 'Group picture', () => setCard({ cardGroup: !settings.cardGroup })], undo, copy, ['S', 'Save PNG', saveCard]];
+    const done = ['Esc', 'Done', escapeFrom()];
+    if (picked('picture')) return [['← →', 'Try other pictures'], ['Drag', 'Move in its frame'], ['Scroll', 'Zoom'], ['Del', 'Take it off'], done, undo];
+    if (picked('add')) return [['Click', 'Add a picture'], done];
+    if (view.spot) return [['← → ↑ ↓', 'Move a little'], ['+ −', 'Size'], ['Shift', 'Keep the shape or line'], ['Alt', 'No guides'], ['Del', picked('extra') ? 'Delete' : 'Hide'], done, undo];
+    return [['← →', isEachCard() ? 'Members' : 'Versions'], ['1 to 5', 'Pictures each'], ['M', isFree() ? 'Trade places' : 'Move freely', () => setFree(!isFree())], ['A', 'Add text', addText], undo, copy, ['S', 'Save PNG', saveCard]];
   }
 
   function cardKey(event, code) {
+    const own = view.spot && pickedKey(event, code);
+    if (own) return own;
     const digit = digitOf(code);
     if (digit >= 1 && digit <= MAX_CARD_PICTURES) return () => setCardCount(digit);
     const step = (by) => () => {
-      if (view.spot) tryPicture(by);
+      if (picked('picture')) tryPicture(by);
       else if (isEachCard()) { view.page += by; renderActiveTab(); } else stepVersion(by);
     };
     return {
       ArrowLeft: step(-1), ArrowRight: step(1), ArrowUp: () => stepVersion(-1), ArrowDown: () => stepVersion(1),
       KeyT: () => setCard({ cardGroup: !settings.cardGroup }), KeyO: () => setCard(settings.cardLayout === 'solo' ? { cardLayout: 'wall' } : { cardEach: !settings.cardEach }),
+      KeyM: () => setFree(!isFree()), KeyA: addText,
       KeyS: saveCard, Enter: copyCard, NumpadEnter: copyCard,
     }[code];
   }
@@ -12202,6 +12588,924 @@
     list.addEventListener('pointerup', (e) => { if (drag && e.pointerId === drag.pointerId) finish(true); });
     list.addEventListener('pointercancel', () => finish(false));
     list.addEventListener('lostpointercapture', () => finish(false));
+  }
+
+  // =========================================================================
+  // App only: editing right on the card. Everything on it can be clicked, dragged and changed.
+  // `view.spot` is what is picked now, one of:
+  //   { kind: 'picture', place, i }  one picture of a member. Dragging moves it inside its frame.
+  //   { kind: 'tile', place }        a member's whole box, while moving freely
+  //   { kind: 'part', key }          a text the look draws
+  //   { kind: 'extra', id }          a text or picture added by hand
+  //   { kind: 'add' }                choosing a picture to add
+  // =========================================================================
+  const isTierList = () => settings.cardLayout === 'tierlist';
+  const isFree = () => Boolean(view.free) && !isTierList();
+  const picked = (kind) => Boolean(view.spot && view.spot.kind === kind);
+
+  function editCard(label, change, once) {
+    edit(label, (s) => change(s.cardEdits, s), once);
+  }
+
+  // This card's own places, made when they are first needed
+  function placesOf(edits, group) {
+    const id = cardKeyOf(settings);
+    if (!edits[group][id]) edits[group][id] = {};
+    return edits[group][id];
+  }
+
+  function patchPlace(edits, group, id, patch) {
+    const all = placesOf(edits, group);
+    all[id] = { ...all[id], ...patch };
+  }
+
+  const extraById = (id, edits = session.cardEdits) => edits.extras.find((x) => x.id === id);
+  const partEdit = (key) => (session.cardEdits.parts[cardKeyOf(settings)] || {})[key] || {};
+  const isSame = (a, b) => Boolean(a && b) && sameValue(a, b);
+
+  function pickSpot(spot, { type = false } = {}) {
+    view.spot = isSame(view.spot, spot) ? null : spot;
+    view.typeNow = type && Boolean(view.spot);
+    renderActiveTab();
+  }
+
+  function dropPick() {
+    view.spot = null;
+    renderActiveTab();
+  }
+
+  const PART_NAMES = { title: 'Title', details: 'Details', group: 'Group', show: 'Show', date: 'Date', era: 'Badge', average: 'Average', mvp: 'Best member', top3: 'Top 3 line', credit: 'Bottom line', line0: 'Details', line1: 'Details' };
+
+  function partName(key) {
+    const [what, id] = key.split(':');
+    return id ? `${placeName(id)}'s ${what}` : PART_NAMES[what] || 'Text';
+  }
+
+  // --- Dragging ---
+  // Tells a drag from a click. `begin` returns { move, end } for the drag, or nothing for no drag.
+  function draggable(node, { begin, tap }) {
+    node.addEventListener('pointerdown', (e) => {
+      if (e.button) return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeMenu();
+      const typing = shadow.activeElement;
+      if (typing && typing !== node) typing.blur();
+      node.setPointerCapture(e.pointerId);
+      const start = { x: e.clientX, y: e.clientY };
+      let drag = null;
+      const move = (ev) => {
+        const dx = ev.clientX - start.x;
+        const dy = ev.clientY - start.y;
+        if (!drag) {
+          if (Math.hypot(dx, dy) < 4) return;
+          drag = begin(e);
+          if (!drag) return;
+          dragging = true;
+          if (screenEl.querySelector('.pop')) screenEl.querySelector('.pop').hidden = true;
+        }
+        drag.move(dx, dy, ev);
+      };
+      const stop = (ev) => {
+        node.removeEventListener('pointermove', move);
+        node.removeEventListener('pointerup', stop);
+        node.removeEventListener('pointercancel', stop);
+        if (!drag) {
+          if (ev.type === 'pointerup' && tap) tap(ev);
+          return;
+        }
+        dragging = false;
+        if (drag.end) drag.end(ev);
+        renderActiveTab();
+      };
+      node.addEventListener('pointermove', move);
+      node.addEventListener('pointerup', stop);
+      node.addEventListener('pointercancel', stop);
+    });
+    node.addEventListener('click', (e) => { if (e.detail === 0 && tap) tap(e); }); // From the keyboard
+    return node;
+  }
+
+  const sheetEl = () => screenEl.querySelector('.sheet');
+  let dragCount = 0; // Every drag is one step for Undo
+
+  function setBox(node, box) {
+    node.style.left = `${box.x * 100}%`;
+    node.style.top = `${box.y * 100}%`;
+    node.style.width = `${box.w * 100}%`;
+    node.style.height = `${box.h * 100}%`;
+    node.style.rotate = box.turn ? `${box.turn}deg` : '';
+  }
+
+  // Edges and middles to line up with: the card's, and those of everything else on it
+  function snapLines(except) {
+    const lines = { x: [0, 0.5, 1], y: [0, 0.5, 1] };
+    const { tiles, parts, extras } = previewCanvas;
+    for (const b of [...tiles, ...parts, ...extras]) {
+      if (b === except || Math.abs(b.turn) > 0.5) continue;
+      lines.x.push(b.x, b.x + b.w / 2, b.x + b.w);
+      lines.y.push(b.y, b.y + b.h / 2, b.y + b.h);
+    }
+    return lines;
+  }
+
+  function showGuides(met) {
+    const sheet = sheetEl();
+    if (!sheet) return;
+    for (const axis of ['x', 'y']) {
+      let line = sheet.querySelector(`.guide.is-${axis}`);
+      if (!line) {
+        line = h('i', { className: `guide is-${axis}` });
+        sheet.append(line);
+      }
+      line.hidden = !met || met[axis] === null;
+      if (!line.hidden) line.style[axis === 'x' ? 'left' : 'top'] = `${met[axis] * 100}%`;
+    }
+  }
+
+  // Changes the place, size or turn of a tile, a text or something added. `box` is its new place.
+  function putBox(spot, before, box, once) {
+    const own = { x: box.x, y: box.y, w: box.w, h: box.h };
+    if (spot.kind === 'tile') {
+      editCard(`moving ${placeName(spot.place)}`, (e) => {
+        // A box moved for the first time comes to the front, so it never slips behind another one
+        const all = placesOf(e, 'tiles');
+        const z = all[spot.place] ? all[spot.place].z || 0 : Math.max(0, ...Object.values(all).map((t) => t.z || 0)) + 1;
+        patchPlace(e, 'tiles', spot.place, { ...own, turn: box.turn, z });
+      }, once);
+    } else if (spot.kind === 'part') {
+      const was = before.edit;
+      editCard(`moving a text`, (e) => patchPlace(e, 'parts', spot.key, {
+        x: (was.x || 0) + box.x + box.w / 2 - before.x - before.w / 2,
+        y: (was.y || 0) + box.y + box.h / 2 - before.y - before.h / 2,
+        size: clamp((was.size || 1) * (box.w / before.w), 0.2, 8),
+        turn: (was.turn || 0) + box.turn - before.turn,
+      }), once);
+    } else {
+      editCard('moving something you added', (e) => {
+        const x = extraById(spot.id, e);
+        const was = before.edit;
+        Object.assign(x, { x: box.x + box.w / 2, y: box.y + box.h / 2, turn: box.turn });
+        if (x.picture) Object.assign(x, { w: was.w * (box.w / before.w), h: was.h * (box.h / before.h) });
+        else x.size = clamp(was.size * (box.w / before.w), 0.012, 0.6);
+      }, once);
+    }
+  }
+
+  // The box of what is picked, as it is on the card now
+  function pickedBox(spot = view.spot) {
+    if (!spot || !previewCanvas) return null;
+    const { tiles, parts, extras } = previewCanvas;
+    if (spot.kind === 'tile') return tiles.find((t) => t.place === spot.place) || null;
+    if (spot.kind === 'part') return parts.find((p) => p.key === spot.key) || null;
+    if (spot.kind === 'extra') return extras.find((x) => x.id === spot.id) || null;
+    return null;
+  }
+
+  function remember(spot, box) {
+    const own = spot.kind === 'part' ? partEdit(spot.key) : spot.kind === 'extra' ? extraById(spot.id) : {};
+    return { ...box, edit: { ...own } };
+  }
+
+  function startMove(spot, item) {
+    const sheet = sheetEl().getBoundingClientRect();
+    const before = remember(spot, item);
+    const lines = snapLines(item);
+    const once = `drag:${++dragCount}`;
+    return {
+      move(dx, dy, ev) {
+        let x = before.x + dx / sheet.width;
+        let y = before.y + dy / sheet.height;
+        if (ev.shiftKey) {
+          if (Math.abs(dx) > Math.abs(dy)) y = before.y;
+          else x = before.x;
+        }
+        const met = ev.altKey ? { dx: 0, dy: 0, x: null, y: null } : snapBox({ ...before, x, y }, lines, { x: 6 / sheet.width, y: 6 / sheet.height });
+        const box = { ...before, x: x + met.dx, y: y + met.dy };
+        showGuides(met);
+        putBox(spot, before, box, once);
+        followBox(spot, box);
+        refreshPreview(true);
+      },
+    };
+  }
+
+  // Moves the outline and handles along during a drag
+  function followBox(spot, box) {
+    const sheet = sheetEl();
+    if (!sheet) return;
+    for (const node of sheet.querySelectorAll('[data-spot]')) if (node.dataset.spot === stableText(spot)) setBox(node, box);
+  }
+
+  const turned = (x, y, degrees) => {
+    const a = (degrees * Math.PI) / 180;
+    return { x: x * Math.cos(a) - y * Math.sin(a), y: x * Math.sin(a) + y * Math.cos(a) };
+  };
+
+  function startResize(spot, side, down) {
+    const sheet = sheetEl().getBoundingClientRect();
+    const item = pickedBox(spot);
+    if (!item) return null;
+    const before = remember(spot, item);
+    const lines = snapLines(item);
+    const once = `drag:${++dragCount}`;
+    const middle = { x: sheet.left + (item.x + item.w / 2) * sheet.width, y: sheet.top + (item.y + item.h / 2) * sheet.height };
+    const px = { x: item.x * sheet.width, y: item.y * sheet.height, w: item.w * sheet.width, h: item.h * sheet.height };
+    const isText = spot.kind === 'part' || (spot.kind === 'extra' && !extraById(spot.id).picture);
+    const far = Math.max(4, Math.hypot(down.clientX - middle.x, down.clientY - middle.y));
+    return {
+      move(dx, dy, ev) {
+        let box;
+        if (side === 'turn') {
+          let turn = (Math.atan2(ev.clientY - middle.y, ev.clientX - middle.x) * 180) / Math.PI + 90;
+          turn = ((turn + 540) % 360) - 180;
+          if (ev.shiftKey) turn = Math.round(turn / 15) * 15;
+          else if (Math.abs(turn) < 2.5) turn = 0;
+          box = { ...before, turn: Math.round(turn * 10) / 10 };
+        } else if (isText) {
+          // Text keeps its shape and grows from the middle
+          const k = Math.max(0.1, Math.hypot(ev.clientX - middle.x, ev.clientY - middle.y) / far);
+          box = { ...before, x: before.x + (before.w * (1 - k)) / 2, y: before.y + (before.h * (1 - k)) / 2, w: before.w * k, h: before.h * k };
+        } else {
+          const by = turned(dx, dy, -item.turn);
+          if (!item.turn && !ev.altKey) {
+            const corner = { x: (side.includes('w') ? px.x : px.x + px.w) + by.x, y: (side.includes('n') ? px.y : px.y + px.h) + by.y, w: 0, h: 0 };
+            const met = snapBox(corner, { x: lines.x.map((v) => v * sheet.width), y: lines.y.map((v) => v * sheet.height) }, { x: 6, y: 6 });
+            const across = /[ew]/.test(side);
+            const down2 = /[ns]/.test(side);
+            if (across) by.x += met.dx;
+            if (down2) by.y += met.dy;
+            showGuides({ x: across && met.x !== null ? met.x / sheet.width : null, y: down2 && met.y !== null ? met.y / sheet.height : null });
+          }
+          const r = resizeBox(px, side, by.x, by.y, { keep: ev.shiftKey, min: 20 });
+          // A turned box keeps its other side where it was
+          const shift = turned(r.x + r.w / 2 - px.x - px.w / 2, r.y + r.h / 2 - px.y - px.h / 2, item.turn);
+          const cx = px.x + px.w / 2 + shift.x;
+          const cy = px.y + px.h / 2 + shift.y;
+          box = { ...before, x: (cx - r.w / 2) / sheet.width, y: (cy - r.h / 2) / sheet.height, w: r.w / sheet.width, h: r.h / sheet.height };
+        }
+        putBox(spot, before, box, once);
+        followBox(spot, box);
+        refreshPreview(true);
+      },
+    };
+  }
+
+  // --- Trading places: drag a picture onto another one ---
+  function startTrade(from) {
+    const thumb = h('div', { className: 'ghost' }, h('img', { alt: '', src: thumbOf(from.id) }));
+    drawer.append(thumb);
+    let over = null;
+    let row = null;
+    const clear = () => {
+      for (const n of screenEl.querySelectorAll('.spot.over, .tier-row.over')) n.classList.remove('over');
+    };
+    return {
+      move(dx, dy, ev) {
+        thumb.style.translate = `${ev.clientX}px ${ev.clientY}px`;
+        const hit = shadow.elementFromPoint(ev.clientX, ev.clientY);
+        const node = hit && hit.closest && hit.closest('.spot');
+        clear();
+        over = null;
+        row = null;
+        if (node && !(node.dataset.place === from.place && Number(node.dataset.i) === from.i)) {
+          over = { place: node.dataset.place, i: Number(node.dataset.i) };
+        }
+        const sheet = sheetEl().getBoundingClientRect();
+        const y = (ev.clientY - sheet.top) / sheet.height;
+        if (isTierList() && ev.clientX >= sheet.left && ev.clientX <= sheet.right) {
+          const at = previewCanvas.rows.findIndex((r) => y >= r.y && y <= r.y + r.h);
+          const mine = scoreToTier(session.members[from.place].score) || 'unrated';
+          if (at >= 0 && previewCanvas.rows[at].tier !== mine) {
+            row = previewCanvas.rows[at];
+            over = null;
+            screenEl.querySelectorAll('.tier-row')[at].classList.add('over');
+          }
+        }
+        if (over && canTrade(from, over)) node.classList.add('over');
+        else over = null;
+      },
+      end() {
+        clear();
+        thumb.remove();
+        if (row) moveToTier(from.place, row.tier);
+        else if (over) trade(from, over);
+      },
+    };
+  }
+
+  const canTrade = (a, b) => a.place === b.place || (a.place !== GROUP_PILE && b.place !== GROUP_PILE);
+
+  function trade(a, b) {
+    if (a.place === b.place) {
+      const shown = picturesOnCard(a.place);
+      edit(`order of ${placeName(a.place)}'s pictures`, (s) => swapCardPicture(s, a.place, shown, b.i, shown[a.i], pictureContext));
+      return;
+    }
+    const wasByScore = RANKED_LAYOUTS.includes(settings.cardLayout) && !session.cardEdits.order.length;
+    editCard(`${placeName(a.place)} and ${placeName(b.place)} trading places`, (e, s) => {
+      e.order = tradePlaces([...new Set([...cardPeople(), ...s.order])], a.place, b.place);
+      // Boxes placed by hand trade too, so the members really do change places
+      const own = e.tiles[cardKeyOf(settings)];
+      if (own && (own[a.place] || own[b.place])) [own[a.place], own[b.place]] = [own[b.place], own[a.place]];
+      if (own) for (const id of [a.place, b.place]) if (!own[id]) delete own[id];
+    });
+    showDrawerToast(wasByScore ? 'This card now uses your order instead of the scores' : `${placeName(a.place)} and ${placeName(b.place)} traded places`, 'info');
+  }
+
+  function moveToTier(id, tier) {
+    const score = tier === 'unrated' ? null : tierToDefaultScore(tier);
+    edit(`${placeName(id)}'s score`, (s) => { s.members[id].score = score; });
+    showDrawerToast(score === null ? `${placeName(id)} has no score now` : `${placeName(id)} is now ${tier}, ${score.toFixed(1)}`, 'info');
+  }
+
+  // --- What lies over the card ---
+  function spotNode(spot, className, item, label) {
+    const node = h('button', { className: `${className} ${isSame(view.spot, spot) ? 'sel' : ''}`, 'aria-label': label, data: { spot: stableText(spot) } });
+    setBox(node, item);
+    return node;
+  }
+
+  function pictureNode(item) {
+    const spot = { kind: 'picture', place: item.place, i: item.i };
+    const on = isSame(view.spot, spot);
+    const node = spotNode(spot, 'spot', item, `${placeName(item.place)}, picture ${item.i + 1}. Click to change it, drag to trade places`);
+    Object.assign(node.dataset, { place: item.place, i: item.i });
+    node.title = on ? 'Drag to move the picture in its frame, scroll to zoom' : '';
+    draggable(node, { tap: () => pickSpot(spot), begin: () => (on ? startPan(item) : startTrade(item)) });
+    node.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      zoomPicture(item.id, e.deltaY < 0 ? 1.08 : 1 / 1.08);
+    }, { passive: false });
+    node.addEventListener('contextmenu', (e) => openMenu(e, placeName(item.place), pictureMenu(item)));
+    return node;
+  }
+
+  // Moves a picture inside its frame, exactly along with the pointer
+  function startPan(item) {
+    const sheet = sheetEl().getBoundingClientRect();
+    const crop = normalizeCrop(pictureCrop(session, item.id, allPictures()));
+    const fix = normalizeFix(session.cardEdits.fix[item.id]);
+    const sr = sourceRect(16, 9, item.shape, crop);
+    const cx = sr.sx / 16 + sr.sw / 32;
+    const cy = sr.sy / 9 + sr.sh / 18;
+    const w = item.w * sheet.width;
+    const hh = item.h * sheet.height;
+    const k = coverTurn(fix.turn, w, hh);
+    const once = `drag:${++dragCount}`;
+    return {
+      move(dx, dy) {
+        const by = turned(dx, dy, -(item.turn + fix.turn));
+        const fx = clamp(cx - ((fix.flip ? -by.x : by.x) / w / k) * (sr.sw / 16), 0, 1);
+        const fy = clamp(cy - (by.y / hh / k) * (sr.sh / 9), 0, 1);
+        edit(`moving a picture of ${placeName(item.place)}`, (s) => setPictureCrop(s, item.id, { ...crop, fx, fy }), once);
+        refreshPreview(true);
+      },
+    };
+  }
+
+  function movableNode(spot, className, item, label, menu) {
+    const node = spotNode(spot, className, item, label);
+    const isText = spot.kind === 'part' || (spot.kind === 'extra' && !extraById(spot.id).picture);
+    draggable(node, { tap: () => pickSpot(spot, { type: isText }), begin: () => startMove(spot, item) });
+    node.addEventListener('contextmenu', (e) => openMenu(e, label, menu));
+    return node;
+  }
+
+  function tileNode(item) {
+    const spot = { kind: 'tile', place: item.place };
+    const node = spotNode(spot, 'tile-box', item, placeName(item.place));
+    draggable(node, {
+      begin: () => startMove(spot, item),
+      tap: (e) => {
+        // The first click redraws the outlines, so the browser's own double click never comes
+        const again = lastTap.place === item.place && e.timeStamp - lastTap.at < 400;
+        lastTap = { place: again ? '' : item.place, at: e.timeStamp };
+        if (again) pickPictureAt(e, item.place);
+        else pickSpot(spot);
+      },
+    });
+    node.addEventListener('contextmenu', (e) => openMenu(e, placeName(item.place), tileMenu(item.place)));
+    return node;
+  }
+
+  let lastTap = { place: '', at: 0 };
+
+  function pickPictureAt(e, place) {
+    const sheet = sheetEl().getBoundingClientRect();
+    const x = (e.clientX - sheet.left) / sheet.width;
+    const y = (e.clientY - sheet.top) / sheet.height;
+    const own = previewCanvas.spots.filter((s) => s.place === place);
+    const hit = own.find((s) => x >= s.x && x <= s.x + s.w && y >= s.y && y <= s.y + s.h) || own[0];
+    if (!hit) return;
+    view.spot = { kind: 'picture', place, i: hit.i };
+    renderActiveTab();
+  }
+
+  function handleNodes(spot, item) {
+    const isText = spot.kind === 'part' || (spot.kind === 'extra' && !extraById(spot.id).picture);
+    const frame = h('div', { className: 'handles', data: { spot: stableText(spot) } }, ['turn', 'nw', 'ne', 'sw', 'se', ...(isText ? [] : ['n', 's', 'w', 'e'])].map((side) => {
+      const grip = h('button', { className: `grip is-${side}`, tabindex: '-1', 'aria-label': side === 'turn' ? 'Turn' : 'Change the size' });
+      return draggable(grip, { begin: (e) => startResize(spot, side, e) });
+    }));
+    setBox(frame, item);
+    return frame;
+  }
+
+  // The outlines for everything on the card, in the order they lie on it
+  function cardOverlay(canvas) {
+    const free = isFree();
+    const nodes = [];
+    if (isTierList()) nodes.push(...canvas.rows.map((r) => h('i', { className: 'tier-row', style: { top: `${r.y * 100}%`, height: `${r.h * 100}%` } })));
+    if (free) nodes.push(...canvas.tiles.map(tileNode));
+    nodes.push(...canvas.spots.filter((s) => !free || isSame(view.spot, { kind: 'picture', place: s.place, i: s.i })).map(pictureNode));
+    nodes.push(...canvas.parts.map((p) => movableNode({ kind: 'part', key: p.key }, 'part-box', p, partName(p.key), partMenu(p.key))));
+    nodes.push(...canvas.extras.map((x) => movableNode({ kind: 'extra', id: x.id }, 'part-box', x, extraById(x.id) && extraById(x.id).picture ? 'Added picture' : 'Added text', extraMenu(x.id))));
+    const item = pickedBox();
+    if (item) nodes.push(handleNodes(view.spot, item));
+    return nodes;
+  }
+
+  // --- Actions ---
+  function setFree(on) {
+    if (on && isTierList()) {
+      showDrawerToast('The tier list keeps its rows. Drag a member to another row to change the tier.', 'info');
+      return;
+    }
+    view.free = on;
+    view.spot = null;
+    renderActiveTab();
+  }
+
+  function addText() {
+    const id = genId('x');
+    editCard('new text', (e) => e.extras.push({ id, text: 'Your text', x: 0.5, y: 0.5, size: 0.07, font: 'bold', color: '#ffffff', back: true, turn: 0 }));
+    view.spot = { kind: 'extra', id };
+    view.typeNow = true;
+    renderActiveTab();
+  }
+
+  function addPicture(pictureId) {
+    const id = genId('x');
+    const { width, height } = previewCanvas || { width: 4, height: 5 };
+    editCard('new picture', (e) => e.extras.push({ id, picture: pictureId, x: 0.5, y: 0.5, w: 0.3, h: 0.3 * (width / height) * 1.25, back: true, turn: 0 }));
+    view.spot = { kind: 'extra', id };
+    renderActiveTab();
+  }
+
+  function dropExtra(id) {
+    editCard('removing something you added', (e) => { e.extras = e.extras.filter((x) => x.id !== id); });
+    dropPick();
+  }
+
+  function copyExtra(id) {
+    const next = genId('x');
+    editCard('copy', (e) => { const x = extraById(id, e); e.extras.push({ ...x, id: next, x: Math.min(1, x.x + 0.03), y: Math.min(1, x.y + 0.03) }); });
+    view.spot = { kind: 'extra', id: next };
+    renderActiveTab();
+  }
+
+  function hidePart(key) {
+    editCard(`hiding ${partName(key)}`, (e) => patchPlace(e, 'parts', key, { hide: true }));
+    dropPick();
+  }
+
+  function hideMember(id, hide = true) {
+    if (hide && cardPeople().length < 2) {
+      showDrawerToast('A card needs at least one member', 'info');
+      return;
+    }
+    editCard(`${hide ? 'hiding' : 'showing'} ${placeName(id)}`, (e) => { e.people[id] = { ...e.people[id], hide }; });
+    dropPick();
+  }
+
+  function setPerson(id, patch) {
+    editCard(`${placeName(id)}'s pictures`, (e) => { e.people[id] = { ...e.people[id], ...patch }; });
+    renderActiveTab();
+  }
+
+  // Takes one picture off the card. The member shows one less from then on.
+  function dropPicture(place, i) {
+    const shown = picturesOnCard(place);
+    if (place === GROUP_PILE) {
+      view.spot = null;
+      setCard({ cardGroup: false });
+      return;
+    }
+    if (shown.length < 2) {
+      hideMember(place);
+      return;
+    }
+    const left = shown.filter((_, n) => n !== i);
+    editCard(`taking a picture of ${placeName(place)} off`, (e, s) => {
+      // The spot goes last, and then there is one less
+      const list = [...left, shown[i]];
+      const own = new Set(ownPictures(place).map((p) => p.id));
+      s.stars = [...s.stars.filter((id) => !own.has(id)), ...list.slice(0, -1)];
+      settleMain(s, place, pictureList(s, pictureTime), isBlurryPicture);
+      e.people[place] = { ...e.people[place], count: left.length };
+    });
+    dropPick();
+  }
+
+  // 1 brings something to the front, -1 sends it to the back
+  function restack(spot, by) {
+    editCard(by > 0 ? 'bringing to the front' : 'sending to the back', (e) => {
+      if (spot.kind === 'extra') {
+        const x = extraById(spot.id, e);
+        const rest = e.extras.filter((o) => o !== x);
+        e.extras = by > 0 ? [...rest, x] : [x, ...rest];
+        return;
+      }
+      const own = placesOf(e, 'tiles');
+      const all = Object.values(own).map((t) => t.z || 0);
+      const item = previewCanvas.tiles.find((t) => t.place === spot.place);
+      if (!own[spot.place] && item) own[spot.place] = { x: item.x, y: item.y, w: item.w, h: item.h, turn: item.turn };
+      own[spot.place].z = by > 0 ? Math.max(0, ...all) + 1 : Math.min(0, ...all) - 1;
+    });
+    renderActiveTab();
+  }
+
+  function setFix(id, patch, once) {
+    editCard('look of a picture', (e) => {
+      const next = normalizeFix({ ...e.fix[id], ...patch });
+      if (sameValue(next, NO_FIX)) delete e.fix[id];
+      else e.fix[id] = next;
+    }, once);
+  }
+
+  function cardChanged() {
+    const e = session.cardEdits;
+    return e.order.length > 0 || e.extras.length > 0 || CARD_EDIT_PARTS.some((k) => Object.values(e[k]).some((v) => typeof v !== 'object' || Object.keys(v).length > 0));
+  }
+
+  function resetCard() {
+    edit('starting the card over', (s) => { delete s.cardEdits; tidyCardEdits(s); });
+    dropPick();
+    showDrawerToast('The card is back to how the app made it. Undo (Z) brings your changes back.', 'info');
+  }
+
+  // --- Right click ---
+  function pictureMenu({ place, i, id }) {
+    const isMember = place !== GROUP_PILE;
+    return [
+      ['Change this picture', () => { view.spot = { kind: 'picture', place, i }; renderActiveTab(); }],
+      isMember && i > 0 && ['Make it the main picture', () => { trade({ place, i }, { place, i: 0 }); renderActiveTab(); }],
+      ['Mirror', () => { setFix(id, { flip: !normalizeFix(session.cardEdits.fix[id]).flip }); renderActiveTab(); }],
+      ['Take it off the card', () => dropPicture(place, i), 'Del'],
+      isMember && [`Hide ${placeName(place)}`, () => hideMember(place)],
+      ['Wrong member? Show it in Sort', () => { view.at = id; view.spot = null; view.done = false; activeTab = 'sort'; renderActiveTab(); }],
+    ];
+  }
+
+  function tileMenu(place) {
+    const spot = { kind: 'tile', place };
+    const pick = (run) => () => { view.spot = spot; run(); };
+    return [
+      ['Bring to the front', pick(() => restack(spot, 1)), ']'],
+      ['Send to the back', pick(() => restack(spot, -1)), '['],
+      ['Back to its usual place', () => { editCard('usual place', (e) => { delete placesOf(e, 'tiles')[place]; }); renderActiveTab(); }],
+      place !== GROUP_PILE && [`Hide ${placeName(place)}`, () => hideMember(place)],
+    ];
+  }
+
+  function partMenu(key) {
+    return [
+      ['Change', () => { view.spot = { kind: 'part', key }; view.typeNow = true; renderActiveTab(); }],
+      ['Back to its usual place', () => { editCard('usual place', (e) => { delete placesOf(e, 'parts')[key]; }); renderActiveTab(); }],
+      ['Hide', () => hidePart(key), 'Del'],
+    ];
+  }
+
+  function extraMenu(id) {
+    const spot = { kind: 'extra', id };
+    return [
+      ['Copy', () => copyExtra(id)],
+      ['Bring to the front', () => restack(spot, 1), ']'],
+      ['Send to the back', () => restack(spot, -1), '['],
+      ['Delete', () => dropExtra(id), 'Del'],
+    ];
+  }
+
+  // --- Keys for what is picked ---
+  function pickedKey(event, code) {
+    const { spot } = view;
+    const item = pickedBox();
+    if (code === 'Delete' || code === 'Backspace') {
+      if (spot.kind === 'picture') return () => dropPicture(spot.place, spot.i);
+      if (spot.kind === 'tile') return () => (spot.place === GROUP_PILE ? dropPicture(GROUP_PILE, 0) : hideMember(spot.place));
+      if (spot.kind === 'part') return () => hidePart(spot.key);
+      if (spot.kind === 'extra') return () => dropExtra(spot.id);
+    }
+    const bigger = { Equal: 1.06, NumpadAdd: 1.06, Minus: 1 / 1.06, NumpadSubtract: 1 / 1.06 }[code];
+    if (bigger && spot.kind === 'picture') return () => zoomPicture(picturesOnCard(spot.place)[spot.i], bigger);
+    if (!item) return null;
+    const put = (box) => () => {
+      putBox(spot, remember(spot, item), { ...item, ...box }, `keys:${stableText(spot)}`);
+      renderActiveTab();
+    };
+    if (bigger) return put({ x: item.x + (item.w * (1 - bigger)) / 2, y: item.y + (item.h * (1 - bigger)) / 2, w: item.w * bigger, h: item.h * bigger });
+    if ((code === 'BracketLeft' || code === 'BracketRight') && spot.kind !== 'part') return () => restack(spot, code === 'BracketRight' ? 1 : -1);
+    const way = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[code];
+    if (!way) return null;
+    const far = event.shiftKey ? 10 : 1;
+    return put({ x: item.x + (way[0] * far) / previewCanvas.width, y: item.y + (way[1] * far) / previewCanvas.height });
+  }
+
+  // --- Controls ---
+  function slider(label, value, [min, max, step], onInput, { show = (v) => v, reset = null } = {}) {
+    const out = h('output', { text: show(value) });
+    const input = h('input', { type: 'range', min, max, step, 'aria-label': label });
+    input.value = value;
+    input.addEventListener('input', () => {
+      out.textContent = show(Number(input.value));
+      onInput(Number(input.value));
+      refreshPreview(true);
+    });
+    input.addEventListener('change', () => renderActiveTab());
+    if (reset !== null) input.addEventListener('dblclick', () => { onInput(reset); renderActiveTab(); });
+    return h('label', { className: 'slide', title: reset !== null ? 'Double click to reset' : null }, h('span', { text: label }), input, out);
+  }
+
+  function colorField(label, value, fallback, onPick, once) {
+    const input = h('input', { type: 'color', 'aria-label': label });
+    input.value = normalizeHexColor(value, normalizeHexColor(fallback, '#ffffff'));
+    input.addEventListener('input', () => { onPick(input.value, once); refreshPreview(true); });
+    input.addEventListener('change', () => renderActiveTab());
+    return h('div', { className: 'row colr' }, h('label', { className: 'row' }, input, label), value && h('button', { className: 'flat push', text: 'Reset', on: { click: () => { onPick(''); renderActiveTab(); } } }));
+  }
+
+  const percent = (v) => `${Math.round(v * 100)}%`;
+
+  function panelHead(title) {
+    return h('div', { className: 'row' }, h('h2', { text: title }), h('button', { className: 'push', text: 'Done', on: { click: dropPick } }));
+  }
+
+  // How one member differs from the others
+  function memberControls(id) {
+    if (!session.members[id]) return null;
+    const own = session.cardEdits.people[id] || {};
+    const { count, arrange } = howFor(withEdits(settings), id);
+    const max = Math.min(MAX_CARD_PICTURES, ownPictures(id).length);
+    const isOwn = own.count || own.arrange;
+    return h('div', {},
+      h('div', { className: 'row' }, h('h3', { text: `Only ${placeName(id)}` }), isOwn && h('button', { className: 'flat push', text: 'Same as the others', on: { click: () => setPerson(id, { count: 0, arrange: '' }) } })),
+      h('div', { className: 'seg', role: 'group', 'aria-label': 'Pictures' }, [1, 2, 3, 4, 5].map((n) => pressable(String(n), Math.min(count, Math.max(1, max)) === n, () => setPerson(id, { count: n, arrange: n > 1 && arrange === 'one' ? 'side' : own.arrange || '' }), { disabled: n > max }))),
+      count > 1 && h('div', { className: 'seg' }, SETTING_OPTIONS.cardArrange.filter(([x]) => x !== 'one').map(([x, label]) => pressable(label, arrange === x, () => setPerson(id, { arrange: x })))),
+      h('button', { className: 'flat wide', text: `Hide ${placeName(id)} on this card`, on: { click: () => hideMember(id) } }));
+  }
+
+  function fixControls(id) {
+    const f = normalizeFix(session.cardEdits.fix[id]);
+    const set = (key) => (v) => setFix(id, { [key]: v }, `fix:${key}:${id}`);
+    const colored = f.light !== 1 || f.contrast !== 1 || f.color !== 1;
+    return [
+      slider('Turn', f.turn, [-20, 20, 0.5], set('turn'), { show: (v) => `${v}°`, reset: 0 }),
+      slider('Light', f.light, [0.5, 1.6, 0.01], set('light'), { show: percent, reset: 1 }),
+      slider('Contrast', f.contrast, [0.5, 1.6, 0.01], set('contrast'), { show: percent, reset: 1 }),
+      slider('Color', f.color, [0, 2, 0.01], set('color'), { show: percent, reset: 1 }),
+      h('div', { className: 'row' },
+        pressable('Mirror', f.flip, () => { setFix(id, { flip: !f.flip }); renderActiveTab(); }),
+        colored && h('button', { text: 'Same light on all', title: 'Use this light, contrast and color for every picture on the card', on: { click: () => sameLight(f) } })),
+    ];
+  }
+
+  function sameLight({ light, contrast, color }) {
+    const ids = [...new Set(previewCanvas.spots.map((s) => s.id))];
+    editCard('light on every picture', (e) => {
+      for (const id of ids) e.fix[id] = normalizeFix({ ...e.fix[id], light, contrast, color });
+    });
+    renderActiveTab();
+  }
+
+  function pictureGrid(list, { isOn = () => 0, isNow = () => false, onPick, place }) {
+    return h('div', { className: 'swap', 'data-scroll': `swap-${place}` }, list.map((p) => {
+      const at = isOn(p.id);
+      const b = h('button', { className: `${at ? 'on' : ''} ${isNow(p.id) ? 'cur' : ''}`, 'aria-label': at ? `Picture ${at} on the card. Trade places` : 'Use this picture' },
+        h('img', { alt: '', draggable: 'false', src: thumbOf(p.id), style: cropStyle(pictureCrop(session, p.id, list), 4 / 3) }), at > 0 && h('i', { text: at }));
+      return draggable(b, {
+        tap: () => onPick(p.id),
+        begin: () => (place in session.members || place === GROUP_PILE ? startReplace(p.id, place) : null),
+      });
+    }));
+  }
+
+  // Drags a picture from the list onto one of its member's spots
+  function startReplace(id, place) {
+    const thumb = h('div', { className: 'ghost' }, h('img', { alt: '', src: thumbOf(id) }));
+    drawer.append(thumb);
+    let to = null;
+    const clear = () => { for (const n of screenEl.querySelectorAll('.spot.over')) n.classList.remove('over'); };
+    return {
+      move(dx, dy, ev) {
+        thumb.style.translate = `${ev.clientX}px ${ev.clientY}px`;
+        const hit = shadow.elementFromPoint(ev.clientX, ev.clientY);
+        const node = hit && hit.closest && hit.closest('.spot');
+        clear();
+        to = node && node.dataset.place === place ? Number(node.dataset.i) : null;
+        if (to !== null) node.classList.add('over');
+      },
+      end() {
+        clear();
+        thumb.remove();
+        if (to === null) return;
+        view.spot = { kind: 'picture', place, i: to };
+        useOnCard(id);
+      },
+    };
+  }
+
+  // The panel beside the card for what is picked
+  function spotPanel() {
+    const { spot } = view;
+    if (spot.kind === 'picture') return picturePanel(spot);
+    if (spot.kind === 'tile') {
+      if (spot.place !== GROUP_PILE && !cardPeople().includes(spot.place)) return null;
+      return h('div', { className: 'picked' },
+        panelHead(placeName(spot.place)),
+        h('p', { className: 'sub', text: 'Drag to move, pull a corner to resize, turn with the round handle. Double click to change a picture.' }),
+        h('div', { className: 'row' },
+          h('button', { text: 'To the front', on: { click: () => restack(spot, 1) } }),
+          h('button', { text: 'To the back', on: { click: () => restack(spot, -1) } })),
+        memberControls(spot.place));
+    }
+    if (spot.kind === 'add') {
+      return h('div', { className: 'picked' }, panelHead('Add a picture'), h('p', { className: 'sub', text: 'It goes on top of the card. You can move, resize and turn it.' }),
+        pictureGrid(allPictures().filter((p) => p.to !== SKIP_PILE), { onPick: addPicture, place: 'add' }));
+    }
+    const extra = spot.kind === 'extra' && extraById(spot.id);
+    if (extra && extra.picture) {
+      return h('div', { className: 'picked' }, panelHead('Added picture'),
+        h('div', { className: 'row' },
+          h('button', { text: 'To the front', on: { click: () => restack(spot, 1) } }),
+          h('button', { text: 'To the back', on: { click: () => restack(spot, -1) } }),
+          h('button', { className: 'flat', text: 'Delete', on: { click: () => dropExtra(spot.id) } })),
+        toggleRow('Border', extra.back, () => { editCard('border', (e) => { extraById(spot.id, e).back = !extra.back; }); renderActiveTab(); }),
+        extra.back && colorField('Border color', extra.color, '#ffffff', (v, once) => editCard('border color', (e) => { extraById(spot.id, e).color = v; }, once), `edge:${spot.id}`),
+        slider('Zoom', normalizeCrop(cropOf(session, extra.picture)).zoom, [1, 4, 0.01], (v) => setZoom(extra.picture, v), { show: percent, reset: 1 }),
+        fixControls(extra.picture));
+    }
+    return null;
+  }
+
+  function setZoom(id, zoom) {
+    const crop = normalizeCrop(pictureCrop(session, id, allPictures()));
+    edit('zoom', (s) => setPictureCrop(s, id, { ...crop, zoom }), `zoom:${id}`);
+  }
+
+  function picturePanel({ place, i }) {
+    const shown = picturesOnCard(place);
+    const own = ownPictures(place);
+    const id = shown[i];
+    if (!id) return null;
+    const crop = normalizeCrop(pictureCrop(session, id, allPictures()));
+    const moved = !sameValue(crop, normalizeCrop(null)) || session.cardEdits.fix[id];
+    return h('div', { className: 'picked' },
+      panelHead(`${placeName(place)}, picture ${i + 1}`),
+      h('p', { className: 'sub', text: 'Drag it on the card to move it in its frame, scroll to zoom.' }),
+      pictureGrid(own, { isOn: (x) => shown.indexOf(x) + 1, isNow: (x) => x === id, onPick: useOnCard, place }),
+      slider('Zoom', crop.zoom, [1, 4, 0.01], (v) => setZoom(id, v), { show: percent, reset: 1 }),
+      fixControls(id),
+      h('div', { className: 'row' },
+        moved && h('button', { text: 'Reset picture', on: { click: resetPicture } }),
+        h('button', { className: 'flat', text: 'Take it off', on: { click: () => dropPicture(place, i) } })),
+      memberControls(place));
+  }
+
+  // --- The box beside a text, to change it where it is ---
+  function wordField(name, id, props = {}) {
+    const max = { era: 24, handle: 40, caption: 80, note: 200 }[name] || 120;
+    const { words } = session.cardEdits;
+    const m = id && session.members[id];
+    const setting = { era: 'cardEraBadge', handle: 'handle', caption: 'cardFooter' }[name];
+    const word = name === 'name' ? `name:${id}` : name;
+    const usual = { title: session.meta.song, group: groupNameOf(session), show: session.meta.show, date: session.meta.date, video: session.meta.videoTitle, name: m && m.name }[name] || '';
+    const label = { title: 'Title', group: 'Group', show: 'Show', date: 'Date', video: 'Video title', name: 'Name', note: 'Note', era: 'Badge', handle: 'Your handle', caption: 'Caption' }[name];
+    const input = h('input', { type: 'text', maxlength: max, placeholder: usual, 'data-focus': `word-${name}`, ...props });
+    input.value = setting ? settings[setting] : name === 'note' ? m.note || '' : words[word] ?? usual;
+    input.addEventListener('input', () => {
+      const v = input.value;
+      const once = `word:${word}`;
+      if (setting) edit(label.toLowerCase(), () => patchSettings({ [setting]: name === 'era' ? normalizeEraBadge(v) : v.slice(0, max) }), once);
+      else if (name === 'note') edit('note', (s) => { s.members[id].note = v; }, once);
+      else editCard(label.toLowerCase(), (e) => { if (v === usual) delete e.words[word]; else e.words[word] = v; }, once);
+      refreshPreview(true);
+    });
+    return h('label', { className: 'field' }, label, input);
+  }
+
+  function partControls(item) {
+    const id = item.key.split(':')[1];
+    const m = id && session.members[id];
+    const flags = { average: ['showAverage', 'Average'], mvp: ['showMvp', 'Best member'], top3: ['showRankStrip', 'Top 3 line'] };
+    const score = m ? normalizeScore(m.score) : null;
+    const setScore = (v) => { edit(`${placeName(id)}'s score`, (s) => { s.members[id].score = v; }); renderActiveTab(); };
+    return item.fields.map((f) => {
+      if (flags[f]) return toggleRow(flags[f][1], settings[flags[f][0]], () => setCard({ [flags[f][0]]: !settings[flags[f][0]] }));
+      if (f === 'score') {
+        return h('div', { className: 'row' }, h('span', { className: 'sub', text: 'Score' }),
+          h('button', { className: 'push', text: '−', 'aria-label': 'Half a point less', disabled: score === null || score <= 1, on: { click: () => setScore(score - 0.5) } }),
+          h('b', { text: score === null ? 'None' : score.toFixed(1) }),
+          h('button', { text: '+', 'aria-label': 'Half a point more', disabled: score !== null && score >= 10, on: { click: () => setScore(score === null ? 7 : score + 0.5) } }));
+      }
+      return wordField(f, id);
+    });
+  }
+
+  function textPop() {
+    const { spot } = view;
+    if (!spot || !previewCanvas) return null;
+    const extra = spot.kind === 'extra' && extraById(spot.id);
+    if (spot.kind === 'extra' && (!extra || extra.picture)) return null;
+    if (spot.kind !== 'part' && !extra) return null;
+    const pop = h('div', { className: 'pop', role: 'dialog', 'aria-label': extra ? 'Added text' : partName(spot.key) });
+    if (extra) {
+      const change = (patch, once) => editCard('added text', (e) => Object.assign(extraById(spot.id, e), patch), once);
+      const area = h('textarea', { rows: 2, maxlength: 200, 'data-focus': 'word-extra', 'aria-label': 'Text' });
+      area.value = extra.text;
+      area.addEventListener('input', () => { change({ text: area.value }, `extra:${spot.id}`); refreshPreview(true); });
+      pop.append(area,
+        h('div', { className: 'seg wrap' }, EXTRA_FONTS.map(([f, label]) => pressable(label, (extra.font || 'plain') === f, () => { change({ font: f }); renderActiveTab(); }))),
+        slider('Size', extra.size, [0.015, 0.3, 0.001], (v) => change({ size: v }, `size:${spot.id}`), { show: (v) => Math.round(v * 1080) }),
+        colorField('Color', extra.color, '#ffffff', (v, once) => change({ color: v }, once), `ink:${spot.id}`),
+        toggleRow('Background', extra.back, () => { change({ back: !extra.back }); renderActiveTab(); }),
+        h('div', { className: 'row' }, h('button', { text: 'Copy', on: { click: () => copyExtra(spot.id) } }), h('button', { className: 'flat', text: 'Delete', on: { click: () => dropExtra(spot.id) } }), h('button', { className: 'push', text: 'Done', on: { click: dropPick } })));
+      return pop;
+    }
+    const item = previewCanvas.parts.find((p) => p.key === spot.key);
+    if (!item) return null;
+    const own = partEdit(spot.key);
+    const change = (patch, once) => editCard(partName(spot.key), (e) => patchPlace(e, 'parts', spot.key, patch), once);
+    pop.append(...partControls(item),
+      slider('Size', own.size || 1, [0.4, 3, 0.01], (v) => change({ size: v }, `size:${spot.key}`), { show: percent, reset: 1 }),
+      colorField('Color', own.color, item.ink, (v, once) => change({ color: v }, once), `ink:${spot.key}`),
+      h('div', { className: 'row' },
+        h('button', { text: 'Hide', on: { click: () => hidePart(spot.key) } }),
+        Object.keys(own).length > 0 && h('button', { className: 'flat', text: 'Usual place', on: { click: () => { editCard('usual place', (e) => { delete placesOf(e, 'parts')[spot.key]; }); renderActiveTab(); } } }),
+        h('button', { className: 'push', text: 'Done', on: { click: dropPick } })));
+    return pop;
+  }
+
+  // Puts that box under its text, or above it when there is no room
+  function placePop() {
+    const mid = screenEl.querySelector('.mid');
+    if (!mid || dragging) return;
+    let pop = mid.querySelector('.pop');
+    if (!pop) {
+      pop = textPop();
+      if (!pop) return;
+      mid.append(pop);
+    }
+    const item = pickedBox();
+    const sheet = sheetEl();
+    if (!item || !sheet) {
+      pop.remove();
+      return;
+    }
+    pop.hidden = false;
+    const s = sheet.getBoundingClientRect();
+    const m = mid.getBoundingClientRect();
+    const left = s.left - m.left + (item.x + item.w / 2) * s.width - pop.offsetWidth / 2;
+    const under = s.top - m.top + (item.y + item.h) * s.height + 16;
+    const above = s.top - m.top + item.y * s.height - pop.offsetHeight - 44;
+    pop.style.left = `${clamp(left, 8, Math.max(8, m.width - pop.offsetWidth - 8))}px`;
+    pop.style.top = `${clamp(under + pop.offsetHeight > m.height - 8 && above > 0 ? above : under, 8, Math.max(8, m.height - pop.offsetHeight - 8))}px`;
+    if (view.typeNow) {
+      view.typeNow = false;
+      const input = pop.querySelector('input[type="text"], textarea');
+      if (input) {
+        input.focus({ preventScroll: true });
+        input.select();
+      }
+    }
+  }
+
+  // --- The row above the card ---
+  function cardTools() {
+    const free = isFree();
+    const hint = view.spot ? '' : free
+      ? 'Drag anything. Double click a picture to change it.'
+      : isTierList() ? 'Drag a member to another row to change the tier.' : 'Drag a picture onto another to trade places. Click anything to change it.';
+    return h('div', { className: 'tools' },
+      h('div', { className: 'seg', role: 'group', 'aria-label': 'What dragging does' },
+        pressable('Trade places', !free, () => setFree(false), { title: 'Dragging swaps pictures and members (M)' }),
+        pressable('Move freely', free, () => setFree(true), { title: 'Dragging moves members anywhere, with handles to resize and turn (M)' })),
+      h('button', { text: '+ Text', title: 'Add your own text (A)', on: { click: addText } }),
+      h('button', { text: '+ Picture', title: 'Put another picture on top of the card', on: { click: () => { view.spot = { kind: 'add' }; renderActiveTab(); } } }),
+      h('span', { className: 'sub', text: hint }),
+      cardChanged() && h('button', { className: 'flat push', text: 'Start over', title: 'Undo everything you changed on this card', on: { click: resetCard } }));
+  }
+
+  // What was hidden, to bring it back
+  function hiddenList() {
+    const { people, parts } = session.cardEdits;
+    const members = memberIds().filter((id) => people[id] && people[id].hide);
+    const own = parts[cardKeyOf(settings)] || {};
+    const texts = Object.keys(own).filter((key) => own[key].hide && (!key.includes(':') || session.members[key.split(':')[1]]));
+    if (!members.length && !texts.length) return null;
+    return h('div', { className: 'hidden-list' }, h('h3', { text: 'Hidden' }), h('div', { className: 'row' },
+      members.map((id) => h('button', { text: `+ ${placeName(id)}`, on: { click: () => hideMember(id, false) } })),
+      texts.map((key) => h('button', { text: `+ ${partName(key)}`, on: { click: () => { editCard(`showing ${partName(key)}`, (e) => patchPlace(e, 'parts', key, { hide: false })); renderActiveTab(); } } }))));
   }
 
   // =========================================================================
@@ -13377,7 +14681,7 @@
         if (!cur.originalFrameId && cur.frameId) {
           cur.originalFrameId = cur.frameId;
         }
-        session.stars = session.stars.map((id) => (id === cur.frameId ? newFrameId : id));
+        tradePicture(session, cur.frameId, newFrameId);
         cur.frameId = newFrameId;
         applied++;
       } catch (err) {
@@ -13401,7 +14705,7 @@
     if (revertible.length === 0) return;
     pushUndo('revert enhanced photos', session);
     for (const m of revertible) {
-      session.stars = session.stars.map((id) => (id === m.frameId ? m.originalFrameId : id));
+      tradePicture(session, m.frameId, m.originalFrameId);
       m.frameId = m.originalFrameId;
       delete m.originalFrameId;
     }
