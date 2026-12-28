@@ -1393,6 +1393,7 @@
   SETUP_KEYS.push(...CARD_SETUP_KEYS);
 
   Object.assign(DEFAULT_SETTINGS, {
+    guessWho: true, // Look for faces and suggest a member on Sort
     cardAspect: '4:5',
     cardStory: false, // 9:16, apart from cardAspect because older versions only know two shapes
     cardGroup: false, // The group picture under the title
@@ -1441,7 +1442,7 @@
     } else {
       out.tags = null;
     }
-    for (const key of ['cardStory', 'cardGroup', 'cardEach', 'showAverage', 'showMvp', 'showScores', 'showRankStrip', 'cardWatermark', 'showVideoUrlOnCard', 'cardCaps', 'showNames']) out[key] = Boolean(out[key]);
+    for (const key of ['guessWho', 'cardStory', 'cardGroup', 'cardEach', 'showAverage', 'showMvp', 'showScores', 'showRankStrip', 'cardWatermark', 'showVideoUrlOnCard', 'cardCaps', 'showNames']) out[key] = Boolean(out[key]);
     out.cardFooter = typeof out.cardFooter === 'string' ? out.cardFooter.slice(0, 80) : '';
     out.cardEraBadge = normalizeEraBadge(out.cardEraBadge);
     out.cardAccentFrame = normalizeAccentFrame(out.cardAccentFrame);
@@ -2783,6 +2784,7 @@
   //   sorted     [{ frameId, time, to }]  other pictures of a member, the group pile and the skipped pile
   //   stars      [frameId]                pictures chosen for the card, in order
   //   crops      { frameId: crop }        crops of pictures that aren't a member's main one
+  //   faces      { frameId: [[x, y, h]] } where the faces are, see who.js
   //   originals  { frameId: frameId }     the picture an enhanced one came from, unless it is a main one
   // =========================================================================
   const GROUP_PILE = 'group';
@@ -2798,7 +2800,7 @@
   function tidyPictures(s) {
     const text = (id) => typeof id === 'string' && id !== '';
     s.stars = Array.isArray(s.stars) ? [...new Set(s.stars.filter(text))] : [];
-    for (const key of ['crops', 'originals']) if (!s[key] || typeof s[key] !== 'object') s[key] = {};
+    for (const key of ['crops', 'originals', 'faces']) if (!s[key] || typeof s[key] !== 'object') s[key] = {};
     const seen = new Set(Object.values(s.members).flatMap((m) => (m ? [m.frameId, m.originalFrameId] : [])).filter(Boolean));
     const homeless = [];
     s.sorted = (Array.isArray(s.sorted) ? s.sorted : []).filter((x) => {
@@ -3003,7 +3005,7 @@
   }
 
   // A picture without its own crop follows the nearest one in its burst that has been moved,
-  // because a person hardly moves between shots
+  // because a person hardly moves between shots. Without one it starts on the face.
   function pictureCrop(s, id, list) {
     const moved = (x) => {
       const crop = cropOf(s, x);
@@ -3012,11 +3014,147 @@
     if (moved(id)) return moved(id);
     const at = list.findIndex((p) => p.id === id);
     if (at < 0) return null;
+    const onFace = cropFromFaces((s.faces || {})[id], list[at].to === GROUP_PILE);
     const near = list
       .map((p, i) => ({ p, far: Math.abs(i - at) }))
       .filter(({ p, far }) => far && p.burst === list[at].burst && p.to === list[at].to && moved(p.id))
       .sort((a, b) => a.far - b.far)[0];
-    return near ? moved(near.p.id) : null;
+    return near ? moved(near.p.id) : onFace;
+  }
+
+  // =========================================================================
+  // App only: guesses who is in a picture (Pure)
+  // build-app.js puts this file after pictures.js. app/who/worker.js finds the faces.
+  //
+  // looks: Map of a picture's id to its faces, [{ x, y, h, d }]. x, y and h are the middle and the height
+  // as shares of the picture, d describes the face in 128 numbers of length one. Only the places are saved, in
+  // `session.faces`, { frameId: [[x, y, h]] }, with the member's own face first. Crops start from it.
+  // =========================================================================
+  // Measured on two real stages, sorting picture by picture: 9 of 10 guesses right, a guess for 4 of 10 pictures
+  const FACE_LIMIT = 0.55; // A face further than this from a member's faces is never called theirs
+  const FACE_LEAD = 0.05; // How much closer the best member must be than the next one
+  const GROUP_FACES = 4; // This many faces in a wide shot is a group picture. With two known members, one less.
+  const GROUP_FACE_SIZE = 0.2; // In a wide shot, no face is taller than this. In closer ones, the others are often dancers.
+
+  function faceGap(a, b) {
+    let same = 0;
+    for (let i = 0; i < a.length; i++) same += a[i] * b[i];
+    return 1 - same;
+  }
+
+  // Mean of the two closest, so one odd example doesn't decide
+  function gapToExamples(face, examples) {
+    const near = examples.map((d) => faceGap(face.d, d)).sort((a, b) => a - b).slice(0, 2);
+    return near.length ? near.reduce((sum, gap) => sum + gap, 0) / near.length : Infinity;
+  }
+
+  const bySize = (faces) => [...faces].sort((a, b) => b.h - a.h);
+
+  // The biggest face and those of about the same size, so not the people behind
+  function inFront(faces) {
+    const sized = bySize(faces);
+    return sized.filter((f) => f.h > sized[0].h * 0.6);
+  }
+
+  // Dancers stand close to a member in many shots, so three faces are only a group when two of them are members
+  function looksLikeGroup(faces, examples) {
+    const tallest = Math.max(...faces.map((f) => f.h));
+    const near = faces.filter((f) => f.h > tallest * 0.5);
+    if (tallest > GROUP_FACE_SIZE || near.length < GROUP_FACES - 1) return false;
+    if (near.length >= GROUP_FACES) return true;
+    return new Set(near.map((f) => whoIs(f, examples)).filter(Boolean).map((x) => x.to)).size > 1;
+  }
+
+  // Now and then one face is found twice. The bigger find stays.
+  function onePerFace(faces) {
+    return bySize(faces).reduce((kept, f) => (kept.some((k) => Math.hypot((k.x - f.x) * 16 / 9, k.y - f.y) < k.h * 0.5) ? kept : [...kept, f]), []);
+  }
+
+  // The member a face is closest to, or null when nobody is close enough or two are about as close
+  function whoIs(face, examples) {
+    const [first, second] = examples.map(([to, known]) => ({ to, gap: gapToExamples(face, known) })).sort((a, b) => a.gap - b.gap);
+    if (!first || first.gap > FACE_LIMIT || (second && second.gap - first.gap < FACE_LEAD)) return null;
+    return first;
+  }
+
+  // The faces of every member, from the pictures already sorted to them. Pictures with one face count first,
+  // and in the others it is the face closest to those.
+  function memberExamples(list, looks) {
+    const out = new Map();
+    const mixed = [];
+    for (const p of list) {
+      const faces = looks.get(p.id);
+      if (!p.to || isPile(p.to) || !faces || !faces.length) continue;
+      if (faces.length > 1) mixed.push(p);
+      else out.set(p.to, [...(out.get(p.to) || []), faces[0].d]);
+    }
+    for (const p of mixed) out.set(p.to, [...(out.get(p.to) || []), ownFace(looks.get(p.id), out.get(p.to)).d]);
+    return out;
+  }
+
+  function ownFace(faces, examples = []) {
+    const sized = bySize(faces);
+    if (!examples.length) return sized[0];
+    return sized.map((face) => ({ face, gap: gapToExamples(face, examples) })).sort((a, b) => a.gap - b.gap)[0].face;
+  }
+
+  // Guesses a place for every unsorted picture it is sure enough about: Map of id to { to, gap }.
+  // `refused` holds `picture member` pairs that were already turned down.
+  // Pictures of one burst nearly always show the same person, so they help each other.
+  function guessPlaces(list, looks, refused = new Set()) {
+    const examples = memberExamples(list, looks);
+    const guesses = new Map();
+    const bursts = new Map();
+    for (const p of list) {
+      const faces = looks.get(p.id);
+      if (p.to || !faces || !faces.length) continue;
+      const isNot = (to) => refused.has(`${p.id} ${to}`);
+      if (looksLikeGroup(faces, [...examples]) && !isNot(GROUP_PILE)) {
+        guesses.set(p.id, { to: GROUP_PILE, gap: 0 });
+        continue;
+      }
+      // The biggest face decides. Two members side by side is for you to decide, and so is a member beside
+      // a bigger face that nobody knows yet.
+      const known = [...examples].filter(([to]) => !isNot(to));
+      const front = inFront(faces);
+      const found = front.map((face) => ({ face, who: whoIs(face, known) })).filter((x) => x.who);
+      const main = found.filter((x) => x.face.h > front[0].h * 0.9);
+      if (!main.length || found.some((x) => x.who.to !== main[0].who.to)) continue;
+      const guess = main.map((x) => x.who).sort((a, b) => a.gap - b.gap)[0];
+      guesses.set(p.id, guess);
+      const best = bursts.get(p.burst);
+      if (!best || guess.gap < best.gap) bursts.set(p.burst, guess);
+    }
+    for (const p of list) {
+      const best = bursts.get(p.burst);
+      const own = guesses.get(p.id);
+      if (!p.to && best && !(own && own.to === GROUP_PILE) && !refused.has(`${p.id} ${best.to}`)) guesses.set(p.id, best);
+    }
+    return guesses;
+  }
+
+  // What is saved with the stage, so crops and cards know where people are
+  function facePlaces(list, looks) {
+    const examples = memberExamples(list, looks);
+    const round = (n) => Math.round(n * 1000) / 1000;
+    const out = {};
+    for (const p of list) {
+      const faces = looks.get(p.id);
+      if (!faces) continue;
+      const first = faces.length ? ownFace(faces, examples.get(p.to)) : null;
+      out[p.id] = [first, ...bySize(faces).filter((f) => f !== first)].filter(Boolean).map((f) => [round(f.x), round(f.y), round(f.h)]);
+    }
+    return out;
+  }
+
+  // Where a crop starts when nobody moved it: on the member's face with room below it for the outfit,
+  // or on the middle of everyone in a group picture
+  function cropFromFaces(faces, isGroup) {
+    if (!Array.isArray(faces) || !faces.length) return null;
+    const [[x, y, tall]] = faces;
+    if (!isGroup) return normalizeCrop({ fx: x, fy: y + tall * 1.2, zoom: 1 });
+    const xs = faces.map((f) => f[0]);
+    return normalizeCrop({ fx: (Math.min(...xs) + Math.max(...xs)) / 2, zoom: 1 });
   }
 
   // =========================================================================
@@ -6791,6 +6929,8 @@
     .shot > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; cursor: zoom-in; user-select: none; }
     .shot.zoom > img { cursor: zoom-out; transform: scale(2.2); }
     .shot .label { position: absolute; left: 12px; top: 12px; padding: 6px 11px; border-radius: 6px; color: #161616; background: var(--c); font-weight: 600; font-size: 15px; pointer-events: none; }
+    .fr .shot .label.maybe { pointer-events: auto; min-height: 0; background: #161616e6; color: #ffffff; box-shadow: inset 0 0 0 2px var(--c); }
+    .fr .shot .label.maybe:hover { background: var(--c); color: #161616; }
     .shot .starred { position: absolute; right: 12px; top: 12px; padding: 6px 11px; border-radius: 6px; background: #ffffff; color: #161616; font-weight: 600; pointer-events: none; }
     .shot .shots { position: absolute; left: 12px; bottom: 12px; display: flex; gap: 10px; align-items: center; background: #161616e6; border-radius: 7px; padding: 5px 10px; font-size: 13px; pointer-events: none; }
 
@@ -6804,6 +6944,8 @@
     .dock .who span { color: var(--sub); }
     .dock .who.hit { animation: fr-hit 0.4s; }
     @keyframes fr-hit { 0% { background: var(--c); color: #161616; } }
+    .dock .who.guessed { box-shadow: inset 0 0 0 2px var(--c); }
+    .fr .dock .check { flex: none; min-height: 40px; }
     .dock .who.over { background: var(--c); color: #161616; }
     .dock .who.small { min-height: 40px; }
     .dock hr { border: 0; border-top: 1px solid var(--line); width: 100%; margin: 6px 0; flex: none; }
@@ -6837,6 +6979,13 @@
     .fr .gridv button { padding: 0; position: relative; overflow: hidden; border-radius: 3px; aspect-ratio: 16 / 9; min-height: 0; }
     .gridv img { width: 100%; height: 100%; object-fit: cover; }
     .gridv [aria-pressed="true"] { box-shadow: 0 0 0 3px #ffffff; }
+    .checking h2 { font-size: 17px !important; margin: 0 6px 0 4px; }
+    .checking h2 b { color: var(--c); }
+    .fr .checking .gbar { padding: 8px; gap: 10px; }
+    .fr .checking .gridv { gap: 8px; }
+    .fr .checking .gbar .go { background: #ffffff; color: #161616; }
+    .checking .gridv [aria-pressed="true"] { box-shadow: 0 0 0 2px var(--c); }
+    .checking .gridv [aria-pressed="false"] { opacity: 0.3; }
     .gridv i { position: absolute; left: 6px; top: 6px; background: var(--c); color: #161616; border-radius: 4px; padding: 1px 7px; font-style: normal; font-size: 13px; font-weight: 600; }
     .fr.is-full :is(.fr-head, .fr-keys, .dock, .strip, .rail) { display: none; }
     .fr.is-full :is(.sort, .rate) { display: block; }
@@ -9813,7 +9962,7 @@
   function resetView() {
     Object.assign(view, {
       at: '', done: false, burst: true, grid: false, filter: 'all', picked: new Set(), lastPicked: '',
-      full: false, zoom: false, zoomAt: '50% 50%', who: '', shot: '', look: 'one', spot: null, free: false, typeNow: false, page: 0,
+      checking: '', checkIds: [], full: false, zoom: false, zoomAt: '50% 50%', who: '', shot: '', look: 'one', spot: null, free: false, typeNow: false, page: 0,
       startedAt: 0, presses: 0, seconds: 0, addingTag: false, gallery: false, renaming: '',
     });
   }
@@ -9846,6 +9995,7 @@
     stagePictures.clear();
     for (const id of Object.keys(sharpness)) delete sharpness[id];
     blurry = new Set();
+    forgetFaces();
     decoded.clear();
     stripButtons.clear();
     dropCardImages();
@@ -9895,7 +10045,7 @@
             missing: !url,
           });
         }
-        measureSharpness();
+        measureSharpness().then(findFaces);
       }).catch((err) => {
         for (const id of ids) if (!stagePictures.has(id)) stagePictures.set(id, { time: null, url: '', thumb: '', blob: null, missing: true });
         logStatus(`Could not load the pictures: ${err.message}`, 'err');
@@ -10033,6 +10183,7 @@
       if (step.tab && isStageScreen(activeTab)) activeTab = step.tab;
     }
     view.picked.clear();
+    view.checking = '';
     view.spot = null;
     view.done = !allPictures().some((p) => !p.to);
     scheduleSave();
@@ -10145,6 +10296,7 @@
     const draw = { home: drawHome, sort: drawSort, rate: drawRate, card: drawCard, stage: drawStage }[activeTab];
     drawer.dataset.screen = activeTab;
     drawer.classList.toggle('is-full', view.full && (activeTab === 'sort' || activeTab === 'rate'));
+    if (isStageScreen(activeTab)) refreshGuesses();
     drawHead();
     drawKeys();
     renderStatusBanner();
@@ -10259,7 +10411,7 @@
     helpEl.replaceChildren(
       h('div', { className: 'row' }, h('h2', { text: 'All keys' }), h('button', { className: 'push', text: 'Close', on: { click: () => helpEl.close() } })),
       h('div', { className: 'fr-helpgrid' },
-        table('Sort', [['1 to 9', 'Give the outlined pictures to a member'], ['Shift + number', 'Only this shot, or the whole burst when bursts are off'], ['0', 'Group picture'], ['X', 'Skip. Skipped pictures are kept'], ['← or →', 'Shot by shot'], ['↑ or ↓', 'Burst by burst'], ['Space', 'Put it on the card'], ['B', 'Whole bursts on or off'], ['G', 'Grid, to select many at once'], ['Backspace', 'Back to unsorted']]),
+        table('Sort', [['Enter', 'Yes to the guess'], ['C', 'Check all guesses, one member at a time'], ['1 to 9', 'Give the outlined pictures to a member'], ['Shift + number', 'Only this shot, or the whole burst when bursts are off'], ['0', 'Group picture'], ['X', 'Skip. Skipped pictures are kept'], ['← or →', 'Shot by shot'], ['↑ or ↓', 'Burst by burst'], ['Space', 'Put it on the card'], ['B', 'Whole bursts on or off'], ['G', 'Grid, to select many at once'], ['Backspace', 'Back to unsorted']]),
         table('Rate', [['1 to 0', 'Score. 0 is 10'], ['8 then 5', 'Makes 8.5'], ['↑ or ↓', 'Half a point'], ['← or →', 'Pictures of this member'], ['Space', 'Put it on the card'], ['M', 'Make it the main picture'], ['C', 'Compare two pictures'], ['V', 'See all pictures'], ['Q to K', 'Tags'], ['L', 'Favorite'], ['N', 'Note'], ['Backspace', 'Clear the score']]),
         table('Card', [['P', 'All presets'], ['R', 'Shuffle'], ['← or →', 'Other presets, or other pictures for the one you clicked'], ['1 to 5', 'Pictures of each member'], ['M', 'Trade places or move freely'], ['A', 'Add text'], ['Del', 'Hide or take off what you clicked'], ['Arrows', 'Move it a little. Shift moves it more'], ['+ or -', 'Bigger or smaller'], ['[ or ]', 'To the back or front'], ['T', 'Group picture on top'], ['O', 'One card per member'], ['Enter', 'Copy the picture'], ['S', 'Save the PNG']]),
         table('Everywhere', [['Enter', 'The next step'], ['Z', 'Undo'], ['Shift + Z', 'Redo'], ['F', 'Full screen'], ['/ or Ctrl + K', 'Find anything'], ['Esc', 'Back out of what is open']])),
@@ -10453,6 +10605,7 @@
     if (activeTab === 'card' && view.gallery) return () => openGallery(false);
     if (view.zoom) return () => { view.zoom = false; renderActiveTab(); };
     if (view.full) return () => setFullScreen(false);
+    if (activeTab === 'sort' && view.checking) return stopChecking;
     if (activeTab === 'sort' && view.grid) return view.picked.size ? () => { view.picked.clear(); renderActiveTab(); } : () => showGrid(false);
     if (activeTab === 'rate' && view.look !== 'one') return () => { view.look = 'one'; renderActiveTab(); };
     if (activeTab === 'stage') return () => goTo(nextStep() === 'stage' ? 'home' : nextStep());
@@ -10470,6 +10623,158 @@
     redoStack.length = 0;
     enhancePendingPreview = null;
     forgetPictures();
+  }
+
+  // =========================================================================
+  // App only: runs the face finder beside the app, and shows its guesses on Sort.
+  // The descriptions of faces stay in memory and are gone when the stage is closed.
+  // =========================================================================
+  const looks = new Map(); // Picture id to its faces, see who.js
+  let guesses = new Map();
+  let guessedFor = '';
+  let faceWorker = null;
+  let findingFaces = false;
+  let facesFailed = false;
+  let refused = new Set(); // `picture member` pairs you said no to
+
+  // Looking for faces keeps the graphics card busy, so away from Sort it waits until your hands are still
+  const FACE_PAUSE = 2500;
+  let lastTouch = 0;
+  for (const type of ['keydown', 'pointerdown', 'pointermove', 'wheel']) window.addEventListener(type, () => { lastTouch = Date.now(); }, { capture: true, passive: true });
+
+  async function waitForStillHands() {
+    while (activeTab !== 'sort' && Date.now() - lastTouch < FACE_PAUSE) await new Promise((resolve) => setTimeout(resolve, 400));
+  }
+
+  function forgetFaces() {
+    looks.clear();
+    guesses = new Map();
+    guessedFor = '';
+    refused = new Set();
+  }
+
+  function askFaceWorker(id, image) {
+    if (!faceWorker) faceWorker = new Worker('who/worker.js');
+    return new Promise((resolve, reject) => {
+      faceWorker.onmessage = ({ data }) => { if (data.id === id) (data.error ? reject(new Error(data.error)) : resolve(data.faces)); };
+      faceWorker.onerror = (e) => reject(new Error(e.message || 'it could not start'));
+      faceWorker.postMessage({ id, image }, [image]);
+    });
+  }
+
+  function stopFaceWorker() {
+    if (faceWorker) faceWorker.terminate();
+    faceWorker = null;
+  }
+
+  // Descriptions are only needed while there is something to guess. Otherwise the saved places are enough.
+  function picturesToLookAt() {
+    if (!session) return [];
+    const list = allPictures();
+    const guessing = list.some((p) => !p.to);
+    const saved = session.faces || {};
+    const at = Math.max(0, list.findIndex((p) => p.id === view.at));
+    return [...list.slice(at), ...list.slice(0, at)]
+      .filter((p) => !looks.has(p.id) && (guessing || !saved[p.id]) && (stagePictures.get(p.id) || {}).blob)
+      .map((p) => p.id);
+  }
+
+  async function findFaces() {
+    if (findingFaces || facesFailed || !settings.guessWho || !session) return;
+    const forStage = session.videoId;
+    const isSame = () => session && session.videoId === forStage && settings.guessWho;
+    findingFaces = true;
+    let drawnAt = Date.now();
+    try {
+      for (let next = picturesToLookAt(); next.length; next = isSame() ? picturesToLookAt() : []) {
+        const [id] = next;
+        await waitForStillHands();
+        if (!isSame()) break;
+        const image = await createImageBitmap(stagePictures.get(id).blob).catch(() => null);
+        const faces = image ? await askFaceWorker(id, image) : [];
+        if (!isSame()) break;
+        looks.set(id, onePerFace(faces));
+        // A quick look at the one on screen, the rest a few at a time
+        if (id === view.at || Date.now() - drawnAt > 1500) {
+          drawnAt = Date.now();
+          showGuesses();
+        }
+      }
+    } catch (err) {
+      facesFailed = true;
+      logStatus(`Guessing members doesn't work here: ${err.message}. Sorting works as before.`, 'warn');
+    } finally {
+      findingFaces = false;
+      if (facesFailed) stopFaceWorker();
+    }
+    if (session && session.videoId !== forStage) findFaces();
+    else {
+      stopFaceWorker(); // It holds a lot of memory
+      if (session) showGuesses();
+    }
+  }
+
+  function showGuesses() {
+    if (!refreshGuesses() || !isStageScreen(activeTab) || isTypingInDrawer() || dragging) return;
+    // A redraw while someone picks pictures or edits the card would get in the way
+    if (activeTab === 'sort' ? !view.zoom && !(view.grid && view.picked.size) : activeTab === 'card' && !view.spot) renderActiveTab();
+  }
+
+  // Works the guesses out again when pictures were sorted or looked at. Returns whether anything changed.
+  function refreshGuesses() {
+    if (!session || !settings.guessWho || (!looks.size && !guesses.size)) return false;
+    const list = allPictures();
+    const now = `${session.videoId} ${looks.size} ${refused.size} ${list.map((p) => `${p.id}:${p.to}`).join()}`;
+    if (now === guessedFor) return false;
+    guessedFor = now;
+    guesses = guessPlaces(list, looks, refused);
+    session.faces = { ...session.faces, ...facePlaces(list, looks) }; // Goes along with the next save
+    return true;
+  }
+
+  const guessFor = (id) => (settings.guessWho && guesses.get(id) ? guesses.get(id).to : '');
+
+  function acceptGuess() {
+    const to = guessFor(view.at);
+    const now = allPictures().find((p) => p.id === view.at);
+    if (to && now && !now.to) sortTo(to);
+  }
+
+  // --- Checking all guesses for one member at a time ---
+  function guessGroups() {
+    const open = allPictures().filter((p) => !p.to && guessFor(p.id));
+    return [...memberIds(), GROUP_PILE].map((to) => [to, open.filter((p) => guessFor(p.id) === to).map((p) => p.id)]).filter(([, ids]) => ids.length);
+  }
+
+  function checkGuesses(to = (guessGroups()[0] || [])[0]) {
+    const [, ids] = guessGroups().find(([id]) => id === to) || [];
+    if (!ids) {
+      view.checking = '';
+      showGrid(false);
+      if (!view.done) landAfter([]);
+      renderActiveTab();
+      return;
+    }
+    view.grid = true;
+    view.checking = to;
+    view.zoom = false;
+    view.checkIds = ids;
+    view.picked = new Set(ids);
+    renderActiveTab();
+  }
+
+  function acceptChecked() {
+    const to = view.checking;
+    const yes = view.checkIds.filter((id) => view.picked.has(id));
+    for (const id of view.checkIds) if (!view.picked.has(id)) refused.add(`${id} ${to}`);
+    if (yes.length) putPictures(to, yes);
+    refreshGuesses();
+    checkGuesses();
+  }
+
+  function stopChecking() {
+    view.checking = '';
+    showGrid(false);
   }
 
   // =========================================================================
@@ -13253,6 +13558,7 @@
       if (!allPictures().some((p) => !p.to)) landAfter([]);
     } else if (to) landAfter(ids);
     else view.done = false;
+    if (view.checking) return; // It goes on to the next member's guesses itself
     renderActiveTab();
     showDrawerToast(`${label || `${name}, ${plural(ids.length, 'picture')}`}`, 'info');
     const button = screenEl.querySelector(`[data-place="${to}"]`);
@@ -13301,6 +13607,7 @@
   }
 
   function showGrid(on) {
+    view.checking = '';
     view.grid = on;
     view.picked.clear();
     view.zoom = false;
@@ -13421,8 +13728,9 @@
 
   function placeButton(to, k, label) {
     const count = allPictures().filter((p) => p.to === to).length;
+    const guessed = !view.grid && !view.done && guessFor(view.at) === to;
     return h('button', {
-      className: `who ${isPile(to) ? 'small' : ''}`,
+      className: `who ${isPile(to) ? 'small' : ''} ${guessed ? 'guessed' : ''}`,
       style: { '--c': placeColor(to) },
       data: { place: to },
       title: isPile(to) ? '' : `${label}. Press ${k}, or drag pictures here`,
@@ -13433,6 +13741,7 @@
   function drawDock(list) {
     const blurryLeft = list.filter((p) => !p.to && blurry.has(p.id)).length;
     const people = memberIds();
+    const toCheck = guessGroups().reduce((sum, [, ids]) => sum + ids.length, 0);
     return h('div', { className: `dock ${people.length > 7 ? 'many' : ''}`, 'data-scroll': 'dock' },
       people.map((id, i) => placeButton(id, MEMBER_KEYS[i], placeName(id))),
       h('button', { className: 'flat add', text: people.length ? '+ Member' : 'Add members', on: { click: () => goTo('stage') } }),
@@ -13440,6 +13749,8 @@
       placeButton(GROUP_PILE, '0', 'Group'),
       placeButton(SKIP_PILE, 'X', 'Skip'),
       h('hr'),
+      toCheck > 1 && !view.checking && h('button', { className: 'go check', title: 'See all guesses together, one member at a time', on: { click: () => checkGuesses() } }, `Check ${toCheck} guesses `, key('C')),
+      toggleRow('Guess members', settings.guessWho, () => { patchSettings({ guessWho: !settings.guessWho }); renderActiveTab(); findFaces(); }, { title: 'After you sort a few pictures, the app suggests a member for the rest. Your pictures stay on this computer. The first time it downloads about 40 MB.' }),
       toggleRow('Whole bursts', view.burst, () => { view.burst = !view.burst; renderActiveTab(); }, { title: 'A key sorts every shot of the burst (B)' }),
       blurryLeft > 0 && h('button', { className: 'flat', text: `Skip ${blurryLeft} blurry`, title: 'Skips the shots that are much softer than the best one of their burst. They are kept.', on: { click: skipBlurry } }),
       loosePictures.length > 0 && h('button', { className: 'flat', text: `Add ${loosePictures.length} more`, title: 'Pictures you took of this video that are not in this stage', on: { click: addLoosePictures } })
@@ -13480,6 +13791,23 @@
       shown.length ? grid : h('p', { className: 'fr-wait', text: 'No pictures here.' }));
   }
 
+  function drawChecking(list) {
+    const to = view.checking;
+    const shown = list.filter((p) => view.checkIds.includes(p.id));
+    const no = shown.length - shown.filter((p) => view.picked.has(p.id)).length;
+    return h('div', { className: 'gbox checking', style: { '--c': placeColor(to) } },
+      h('div', { className: 'row gbar' },
+        h('h2', {}, to === GROUP_PILE ? 'Are these group pictures?' : 'Is this ', to !== GROUP_PILE && h('b', { text: placeName(to) }), to !== GROUP_PILE && '?'),
+        h('span', { className: 'sub', text: no ? `${no} left out` : 'Click the ones that are wrong' }),
+        h('button', { className: 'go push', on: { click: acceptChecked } }, `Yes to ${shown.length - no} `, key('Enter')),
+        h('button', { className: 'flat', on: { click: stopChecking } }, 'Stop ', key('Esc'))),
+      h('div', { className: 'gridv', 'data-scroll': `check-${to}`, style: { '--w': `${Math.max(shown.length > 6 ? 260 : 420, gridSize.value)}px` } }, shown.map((p, i) => h('button', {
+        'aria-pressed': String(view.picked.has(p.id)),
+        'aria-label': `Picture ${i + 1}`,
+        on: { click: () => { if (!view.picked.delete(p.id)) view.picked.add(p.id); renderActiveTab(); } },
+      }, h('img', { alt: '', draggable: 'false', src: urlOf(p.id) })))));
+  }
+
   function drawSorted(list) {
     const piles = GRID_FILTERS().slice(2).map(([id, label]) => [id, label, list.filter((p) => p.to === id).length]).filter(([, , n]) => n);
     return h('div', { className: 'shot' }, h('div', { className: 'finish' },
@@ -13513,12 +13841,14 @@
     }
     const now = list.find((p) => p.id === view.at);
     let middle;
-    if (view.grid) middle = drawGrid(list);
+    if (view.checking) middle = drawChecking(list);
+    else if (view.grid) middle = drawGrid(list);
     else if (view.done) middle = drawSorted(list);
     else {
       const burst = list.filter((p) => p.burst === now.burst);
       middle = stageBox(now.id, {
         extras: [
+          !now.to && guessFor(now.id) && h('button', { className: 'label maybe', style: { '--c': placeColor(guessFor(now.id)) }, title: 'The app\'s guess. Press a number if it is someone else', on: { click: acceptGuess } }, `${placeName(guessFor(now.id))}? `, key('Enter')),
           now.to && h('span', { className: 'label', text: placeName(now.to), style: { '--c': placeColor(now.to) } }),
           session.stars.includes(now.id) && h('span', { className: 'starred', text: 'On the card' }),
           h('span', { className: 'shots' },
@@ -13552,21 +13882,25 @@
     const people = memberIds().length;
     const range = people > 1 ? `1 to ${Math.min(9, people)}` : '1';
     const undo = ['Z', 'Undo', () => timeTravel(true)];
+    if (view.checking) return [['Enter', `Yes, ${placeName(view.checking)}`, acceptChecked], ['Click', 'Leave one out'], undo, ['Esc', 'Stop checking', stopChecking]];
     if (view.grid) return [[range, 'Sort selection'], ['Ctrl + A', 'Select all', pickAll], ['Shift + click', 'Select a run'], ['Double click', 'Open'], ['X', 'Skip', () => sortTo(SKIP_PILE)], undo, ['G', 'Back to one', () => showGrid(false)]];
     if (view.done) return [['Enter', 'Rate', () => goTo('rate')], undo, ['G', 'Grid', () => showGrid(true)]];
+    const guess = guessFor(view.at) && !(allPictures().find((p) => p.id === view.at) || {}).to;
     return [
+      guess && ['Enter', `Yes, ${placeName(guessFor(view.at))}`, acceptGuess],
       [range, view.burst ? 'Sort burst' : 'Sort shot'],
       ['Shift', view.burst ? 'One shot only' : 'Whole burst'],
       ['← →', 'Shots'], ['↑ ↓', 'Bursts'],
       ['Space', 'On the card', () => star(view.at)],
       ['X', 'Skip', () => sortTo(SKIP_PILE)], undo,
       ['G', 'Grid', () => showGrid(true)], ['F', 'Full screen', () => setFullScreen(true)],
-    ];
+    ].filter(Boolean);
   }
 
   // Returns what a key does on this screen, or nothing
   function sortKey(event, code) {
     if (!allPictures().length) return null;
+    if (view.checking) return { Enter: acceptChecked, NumpadEnter: acceptChecked }[code];
     const letter = (/^Key([A-Z])$/.exec(code) || [])[1];
     const digit = digitOf(code);
     const member = memberIds()[MEMBER_KEYS.indexOf(digit === null ? letter : String(digit))];
@@ -13579,8 +13913,9 @@
       KeyG: () => showGrid(!view.grid),
       KeyB: () => { view.burst = !view.burst; renderActiveTab(); },
       KeyF: () => setFullScreen(!view.full),
-      Enter: () => { if (view.done) goTo('rate'); },
-      NumpadEnter: () => { if (view.done) goTo('rate'); },
+      KeyC: () => { if (guessGroups().length) checkGuesses(); },
+      Enter: () => { if (view.done) goTo('rate'); else acceptGuess(); },
+      NumpadEnter: () => { if (view.done) goTo('rate'); else acceptGuess(); },
     }[code];
   }
 
@@ -14458,7 +14793,7 @@
 
   function noteStage() {
     const { cardLayout, cardPreset, cardPresets, cardStars, ...rest } = settings;
-    stageNow = stableText([session.videoId, rest, session.members, session.stars, session.crops, session.sorted.length, session.meta, session.order, session.cardEdits, cardMember()]);
+    stageNow = stableText([session.videoId, rest, session.members, session.stars, session.crops, session.faces, session.sorted.length, session.meta, session.order, session.cardEdits, cardMember()]);
   }
 
   async function drawMinis() {
