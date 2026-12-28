@@ -1937,6 +1937,13 @@
     });
   }
 
+  // Does the same at once. toBlob waits up to a second for a quiet moment when the page is covered by
+  // another window, which adds up over a whole stage.
+  function canvasToBlobNow(canvas, type, quality) {
+    const bytes = atob(canvas.toDataURL(type, quality).split(',')[1]);
+    return new Blob([Uint8Array.from(bytes, (c) => c.charCodeAt(0))], { type });
+  }
+
   function sampleAverageLuma(canvas) {
     const pw = 32;
     const ph = 18;
@@ -1983,11 +1990,11 @@
   }
 
   // Turns a drawn picture into what is stored
-  async function packFrame(canvas, videoId, time, info, video) {
+  async function packFrame(canvas, videoId, time, info, video, toBlob = canvasToBlob) {
     const { width, height } = canvas;
     const { videoWidth, videoHeight } = video;
     const avgLuma = sampleAverageLuma(canvas); // Throws SecurityError if tainted
-    const blob = await canvasToBlob(
+    const blob = await toBlob(
       canvas,
       settings.captureFormat === 'png' ? 'image/png' : 'image/jpeg',
       settings.captureFormat === 'jpeg-high' ? 0.98 : 0.92
@@ -2000,7 +2007,7 @@
     const tctx = tc.getContext('2d');
     if (!tctx) throw new Error('Thumbnail Canvas 2D context unavailable.');
     tctx.drawImage(canvas, 0, 0, tc.width, tc.height);
-    const thumbBlob = await canvasToBlob(tc, 'image/jpeg', THUMB_QUALITY);
+    const thumbBlob = await toBlob(tc, 'image/jpeg', THUMB_QUALITY);
 
     const warnings = [];
     if (videoWidth < 1280) warnings.push(`Low resolution source (${videoWidth}×${videoHeight}).`);
@@ -2979,9 +2986,9 @@
   }
 
   function stageProgress() {
-    if (!stageRun.total) return 'Getting ready…';
     const { at, total, kept, ad } = stageRun;
-    return ad ? 'Waiting for the ad to end…' : `Stage: ${at} of ${total}, ${kept.length} kept`;
+    if (ad) return 'Waiting for the ad to end';
+    return total ? `Stage: ${at} of ${total}, ${kept.length} kept` : 'Getting ready';
   }
 
   function showStageProgress() {
@@ -3012,10 +3019,14 @@
   async function waitOutAd(run) {
     if (!isAdShowing()) return;
     run.ad = true;
-    showStageProgress();
+    let shownAt = 0;
     const until = Date.now() + STAGE_AD_MS;
     while (isAdShowing() && !run.stop && currentPageVideoId() === run.pageId) {
       if (Date.now() > until) throw new Error('an ad did not end.');
+      if (Date.now() - shownAt > 10000) {
+        shownAt = Date.now();
+        showStageProgress(); // The message hides by itself after a while
+      }
       const video = getVideoElement();
       if (video && video.paused) Promise.resolve(video.play()).catch(() => {});
       await pause(400);
@@ -3148,7 +3159,7 @@
         }
         last = small;
         if (!going()) break;
-        const { frameRecord, thumbBlob, warnings: found } = await packFrame(run.canvas, run.sessionId, shot.time, currentCaptureInfo(''), video);
+        const { frameRecord, thumbBlob, warnings: found } = await packFrame(run.canvas, run.sessionId, shot.time, currentCaptureInfo(''), video, canvasToBlobNow);
         for (const w of found) warnings.add(w);
         await SessionStore.putFrameAndThumb(frameRecord, thumbBlob);
         if (!session || session.videoId !== run.sessionId) break;
