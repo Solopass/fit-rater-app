@@ -1441,7 +1441,7 @@
     } else {
       out.tags = null;
     }
-    for (const key of ['cardStory', 'cardGroup', 'cardEach', 'showAverage', 'showMvp', 'showScores', 'showRankStrip', 'cardWatermark', 'showVideoUrlOnCard']) out[key] = Boolean(out[key]);
+    for (const key of ['cardStory', 'cardGroup', 'cardEach', 'showAverage', 'showMvp', 'showScores', 'showRankStrip', 'cardWatermark', 'showVideoUrlOnCard', 'cardCaps', 'showNames']) out[key] = Boolean(out[key]);
     out.cardFooter = typeof out.cardFooter === 'string' ? out.cardFooter.slice(0, 80) : '';
     out.cardEraBadge = normalizeEraBadge(out.cardEraBadge);
     out.cardAccentFrame = normalizeAccentFrame(out.cardAccentFrame);
@@ -1449,6 +1449,7 @@
     for (const key of [...Object.keys(CARD_NUMBERS), ...CARD_COLORS]) if (!isCardValue(key, out[key])) out[key] = DEFAULT_SETTINGS[key];
     out.customThemeBg = normalizeHexColor(out.customThemeBg, '#0f0f14');
     out.customThemeAccent = normalizeHexColor(out.customThemeAccent, '#8b5cf6');
+    tidyPresets(out);
   }
 
   const DEFAULT_TAGS = [
@@ -1857,6 +1858,7 @@
       const last = tiles[n - 1];
       return { width, height: Math.round(last ? last.y + last.h : 300), top, tiles };
     }
+    if (MORE_LOOK_COLORS[layout]) return solveMoreLook(layout, n, width, height, part);
     if (layout === 'solo') return { width, height, tiles: n ? [{ x: 0, y: 0, w: width, h: height }] : [] };
     if (layout === 'wall') return { width, height, tiles: fillRows(n, { x: 0, y: 50, w: width, h: height - 50 }, 4, 0, part) };
     if (layout === 'photocard') {
@@ -1892,7 +1894,7 @@
 
   // Can this layout show a group picture under the title?
   function hasGroupBand(layout, big, aspectKey) {
-    return layout !== 'solo' && isLookLayout(layout) && usesBigPhotos(layout, big, aspectKey);
+    return !['solo', 'cover', 'podium'].includes(layout) && isLookLayout(layout) && usesBigPhotos(layout, big, aspectKey);
   }
 
   // `extra.part` comes from biggestPart(), and `extra.band` is the height of the group picture
@@ -1958,6 +1960,7 @@
       while (l > 0.08 && contrastRatio(hslToHex(h, s, l), '#ffffff') < ratio) l -= 0.01;
       return hslToHex(h, s, l);
     };
+    if (MORE_LOOK_COLORS[layout]) return moreLookColors(layout, hue);
     if (PHOTO_LAYOUTS.includes(layout)) {
       return { bg: '#0c0c0f', ink: '#ffffff', sub: '#c9c9d2', accent: '#ffe14a', score: '#ffe14a', label: '#0c0c0f', labelInk: '#ffffff', empty: '#24242b' };
     }
@@ -3032,13 +3035,6 @@
   // =========================================================================
   const CARD_EDIT_PARTS = ['words', 'people', 'fix', 'tiles', 'parts'];
   const NO_FIX = { turn: 0, flip: false, light: 1, contrast: 1, color: 1 };
-  const EXTRA_FONTS = [
-    ['plain', 'Plain'],
-    ['bold', 'Bold'],
-    ['serif', 'Serif'],
-    ['round', 'Round'],
-    ['pen', 'Pen'],
-  ];
 
   function tidyCardEdits(s) {
     const e = s.cardEdits && typeof s.cardEdits === 'object' ? s.cardEdits : {};
@@ -3100,6 +3096,14 @@
   function placeTiles(tiles, ids, settings, width, height) {
     const gap = (settings.cardGap || 0) / 2;
     const own = (settings.edits && settings.edits.tiles[cardKeyOf(settings)]) || {};
+    const edge = settings.cardLayout === 'cover' ? 0 : settings.cardEdge || 0;
+    if (edge && tiles.length) {
+      // Everything moves in from the sides and the bottom. The top stays under the title.
+      const top = Math.min(...tiles.map((t) => t.y));
+      const kx = (width - edge * 2) / width;
+      const ky = (height - top - edge) / (height - top);
+      tiles = tiles.map((t) => ({ ...t, x: edge + t.x * kx, y: top + (t.y - top) * ky, w: t.w * kx, h: t.h * ky }));
+    }
     return tiles.map((t, i) => {
       const put = own[ids[i]];
       if (put) return { ...t, x: put.x * width, y: put.y * height, w: Math.max(8, put.w * width), h: Math.max(8, put.h * height) };
@@ -3156,6 +3160,386 @@
   function coverTurn(turn, w, h) {
     const a = Math.abs((turn * Math.PI) / 180);
     return Math.cos(a) + Math.sin(a) * Math.max(w / h, h / w);
+  }
+
+  // =========================================================================
+  // App only: card styles that work on every look, and the ready-made cards (Pure)
+  // build-app.js puts this file after edits.js. cardstyle.js draws them, presets.js is where they are picked.
+  // =========================================================================
+
+  // Lettering. `file` is in app/fonts, the others are in the userscript. `k` evens out how big they look.
+  const CARD_FONTS = {
+    plain: { label: 'Plain', family: 'system-ui', weight: 800, k: 0.92 },
+    bold: { label: 'Stage', family: 'KFR Barlow', weight: 900, style: 'italic', k: 1.05 },
+    serif: { label: 'Fashion', family: 'KFR Bodoni', weight: 400, k: 1 },
+    round: { label: 'Round', family: 'KFR Jua', weight: 400, k: 1 },
+    pen: { label: 'Pen', family: 'KFR Pen', weight: 400, k: 1.25 },
+    anton: { label: 'Poster', family: 'Anton', file: 'anton', k: 0.98 },
+    bebas: { label: 'Tall', family: 'Bebas Neue', file: 'bebas-neue', k: 1.16 },
+    playfair: { label: 'Magazine', family: 'Playfair Display', file: 'playfair-display', weight: 900, k: 0.94 },
+    abril: { label: 'Cover', family: 'Abril Fatface', file: 'abril-fatface', k: 0.96 },
+    cinzel: { label: 'Movie', family: 'Cinzel', file: 'cinzel', weight: 700, k: 0.84 },
+    grotesk: { label: 'Modern', family: 'Space Grotesk', file: 'space-grotesk', weight: 700, k: 0.94 },
+    syne: { label: 'Gallery', family: 'Syne', file: 'syne', weight: 800, k: 0.88 },
+    unbounded: { label: 'Wide', family: 'Unbounded', file: 'unbounded', weight: 800, k: 0.72 },
+    fredoka: { label: 'Bubble', family: 'Fredoka', file: 'fredoka', weight: 700, k: 1 },
+    righteous: { label: 'Disco', family: 'Righteous', file: 'righteous', k: 0.95 },
+    pacifico: { label: 'Script', family: 'Pacifico', file: 'pacifico', k: 0.84 },
+    caveat: { label: 'Note', family: 'Caveat', file: 'caveat', weight: 700, k: 1.18 },
+    monoton: { label: 'Neon', family: 'Monoton', file: 'monoton', k: 0.84 },
+    vt323: { label: 'Terminal', family: 'VT323', file: 'vt323', k: 1.28 },
+    pixel: { label: 'Pixel', family: 'Press Start 2P', file: 'press-start-2p', k: 0.6 },
+  };
+
+  const EXTRA_FONTS = Object.entries(CARD_FONTS).map(([id, f]) => [id, f.label]);
+
+  // Colors as [id, name, background, second background for a fade, text, accent]
+  const CARD_PALETTES = [
+    ['paper', 'Paper', '#f7f3ea', '', '#1c1917', '#c2410c'],
+    ['snow', 'Snow', '#ffffff', '', '#111111', '#e11d48'],
+    ['pearl', 'Pearl', '#eeeae4', '#d6d0c8', '#2b2623', '#8a5a44'],
+    ['stone', 'Stone', '#d9d9d6', '', '#1f2937', '#0f766e'],
+    ['ink', 'Ink', '#101014', '', '#f8fafc', '#f43f5e'],
+    ['coal', 'Coal and gold', '#14120e', '#292318', '#f8ecd0', '#e0b04a'],
+    ['midnight', 'Midnight', '#0b1230', '#1b2a63', '#eaf0ff', '#7dd3fc'],
+    ['forest', 'Forest', '#0f2a20', '#184435', '#effbf4', '#a3e635'],
+    ['wine', 'Wine', '#3a0a1c', '#5f1230', '#ffeef3', '#fda4af'],
+    ['plum', 'Plum', '#2a1140', '#4a1d6e', '#f7edff', '#f0abfc'],
+    ['cherry', 'Cherry', '#d61f3a', '', '#fff7f2', '#ffd447'],
+    ['tangerine', 'Tangerine', '#ff7a1a', '', '#1e0d02', '#ffffff'],
+    ['lemon', 'Lemon', '#ffe04a', '', '#1b1a10', '#e6005c'],
+    ['lime', 'Lime', '#c8f560', '', '#14210a', '#6d28d9'],
+    ['cobalt', 'Cobalt', '#1a2ec4', '', '#ffffff', '#ffe14a'],
+    ['hotpink', 'Hot pink', '#ff3d9a', '', '#ffffff', '#fff27a'],
+    ['bubblegum', 'Bubblegum', '#ffd0e6', '#ffe9f4', '#6b1140', '#ff3d8f'],
+    ['peach', 'Peach', '#ffe0cc', '#ffc7b0', '#5b2314', '#ef4c3b'],
+    ['butter', 'Butter', '#fff3c4', '', '#51400d', '#e08a00'],
+    ['mint', 'Mint', '#cdf3e2', '#e6fbf3', '#0f4436', '#0d9f74'],
+    ['sky', 'Sky', '#cbe6ff', '#eaf5ff', '#16315f', '#3b7bff'],
+    ['lilac', 'Lilac', '#e3d8ff', '#f3eeff', '#3a2373', '#8b5cf6'],
+    ['sunset', 'Sunset', '#ff8a5c', '#d6379a', '#ffffff', '#ffe48a'],
+    ['aurora', 'Aurora', '#0c3b4d', '#5b2a86', '#f0fdff', '#6ef3c5'],
+    ['ocean', 'Ocean', '#0a5e9c', '#0bb3b0', '#ffffff', '#fff08a'],
+    ['holo', 'Holo', '#ffd6f0', '#c4ecff', '#3b2a5c', '#a855f7'],
+    ['cyber', 'Cyber', '#07070f', '#15082b', '#e9fbff', '#00f0ff'],
+    ['matrix', 'Matrix', '#050a06', '', '#c9ffd6', '#2bff6a'],
+  ].map(([id, name, back, back2, ink, mark]) => ({ id, name, values: { cardBack: back, cardBack2: back2, cardInk: ink, cardMark: mark, lookColors: 'own' } }));
+  const OWN_COLORS = { cardBack: '', cardBack2: '', cardInk: '', cardMark: '', lookColors: 'own' };
+
+  const CARD_FILTERS = {
+    bw: { css: 'grayscale(1) contrast(1.12)' },
+    faded: { css: 'saturate(0.7) contrast(0.86) brightness(1.1)', wash: ['#6f8cff', 'lighten', 0.16] },
+    film: { css: 'saturate(0.88) contrast(1.06) sepia(0.18)', wash: ['#17324a', 'lighten', 0.55] },
+    warm: { css: 'saturate(1.12) sepia(0.16) brightness(1.04)', wash: ['#ff9a3d', 'soft-light', 0.28] },
+    cool: { css: 'saturate(0.96) contrast(1.04)', wash: ['#3d8bff', 'soft-light', 0.38] },
+    pink: { css: 'brightness(1.06) saturate(1.05)', wash: ['#ff7ac0', 'soft-light', 0.46] },
+    punch: { css: 'contrast(1.2) saturate(1.36)' },
+    soft: { css: 'brightness(1.08) contrast(0.92) saturate(1.05)' },
+    sepia: { css: 'sepia(0.78) contrast(1.02)' },
+    duo: { css: 'grayscale(1) contrast(1.15) brightness(1.08)', wash: ['mark', 'multiply', 1] },
+  };
+
+  // Everything a ready-made card sets, beside the look. The first choice is always the look's own.
+  Object.assign(SETTING_OPTIONS, {
+    cardFont: [['own', 'Usual'], ...Object.entries(CARD_FONTS).map(([id, f]) => [id, f.label])],
+    cardPattern: [
+      ['own', 'Usual'], ['none', 'Plain'], ['photo', 'Blurred photo'], ['dots', 'Dots'], ['halftone', 'Halftone'], ['grid', 'Grid'], ['stripes', 'Stripes'],
+      ['checks', 'Checks'], ['rays', 'Rays'], ['waves', 'Waves'], ['stars', 'Stars'], ['hearts', 'Hearts'], ['sparkle', 'Sparkles'], ['confetti', 'Confetti'],
+    ],
+    cardFilter: [['none', 'None'], ['bw', 'Black and white'], ['faded', 'Faded'], ['film', 'Film'], ['warm', 'Warm'], ['cool', 'Cool'], ['pink', 'Pink'], ['punch', 'Strong'], ['soft', 'Soft'], ['sepia', 'Old photo'], ['duo', 'Accent color']],
+    cardCut: [['none', 'Straight'], ['arch', 'Arch'], ['oval', 'Oval'], ['slant', 'Slanted'], ['notch', 'Cut corners'], ['stamp', 'Stamp'], ['hexagon', 'Hexagon'], ['heart', 'Heart']],
+    cardFrame: [['none', 'None'], ['line', 'Line'], ['double', 'Double'], ['thick', 'Thick'], ['corners', 'Corners'], ['dashed', 'Stitched'], ['film', 'Film strip'], ['neon', 'Neon']],
+    cardFinish: [['none', 'None'], ['grain', 'Grain'], ['lines', 'Screen lines'], ['leak', 'Light leak'], ['vignette', 'Dark edges'], ['gloss', 'Gloss']],
+    cardScoreStyle: [['own', 'Usual'], ['plain', 'Number'], ['circle', 'Circle'], ['pill', 'Pill'], ['star', 'Star'], ['heart', 'Heart'], ['burst', 'Sticker'], ['tag', 'Tag'], ['stamp', 'Ink stamp']],
+    cardScoreSpot: [['tr', 'Top right'], ['tl', 'Top left'], ['br', 'Bottom right'], ['bl', 'Bottom left']],
+  });
+  const CARD_STYLE_OPTIONS = ['cardFont', 'cardPattern', 'cardFilter', 'cardCut', 'cardFrame', 'cardFinish', 'cardScoreStyle', 'cardScoreSpot'];
+  Object.assign(CARD_NUMBERS, {
+    cardEdge: [0, 80], // Empty room around the members
+    cardTilt: [0, 10], // Degrees, one member left, the next right
+    cardLine: [0, 16], // A line around each member's picture
+    cardShadow: [0, 60],
+    cardTextSize: [0, 140], // Percent. 0 is the usual
+    cardPatternPower: [0, 200], // Percent. 0 is the usual
+  });
+  const CARD_STYLE_NUMBERS = ['cardEdge', 'cardTilt', 'cardLine', 'cardShadow', 'cardTextSize', 'cardPatternPower'];
+  CARD_COLORS.push('cardBack2', 'cardLineColor');
+  const CARD_STYLE_KEYS = [...CARD_STYLE_OPTIONS, ...CARD_STYLE_NUMBERS, 'cardBack2', 'cardLineColor', 'cardCaps', 'showNames'];
+  CARD_SETUP_KEYS.push(...CARD_STYLE_KEYS);
+  CARD_UNDO_KEYS.push(...CARD_STYLE_KEYS, 'cardPreset');
+  SETUP_KEYS.push(...CARD_STYLE_KEYS);
+  Object.assign(DEFAULT_SETTINGS, {
+    ...Object.fromEntries(CARD_STYLE_OPTIONS.map((name) => [name, SETTING_OPTIONS[name][0][0]])),
+    ...Object.fromEntries(CARD_STYLE_NUMBERS.map((name) => [name, 0])),
+    cardBack2: '', cardLineColor: '', cardCaps: false, showNames: true,
+    cardPresets: null, // Own ready-made cards: [{ id, name, values, places }]. null = take over the saved versions
+    cardStars: null, // Ids of the ones kept beside the card. null = STARRED_FIRST
+    cardPreset: '', // The own one that was picked last, so its changes can be saved
+  });
+
+  // --- More looks. All of them put the pictures first, so they come in one size. ---
+  const MORE_LOOKS = [
+    ['cover', 'Magazine cover'],
+    ['clean', 'Gallery'],
+    ['scrapbook', 'Scrapbook'],
+    ['contact', 'Film roll'],
+    ['blocks', 'Color blocks'],
+    ['desktop', 'Desktop'],
+    ['podium', 'Podium'],
+    ['profile', 'Profiles'],
+  ];
+  const MORE_LOOK_COLORS = {
+    cover: { bg: '#111114', ink: '#ffffff', sub: '#ffffff', accent: '#ff3355', empty: '#2a2a31' },
+    clean: { bg: '#f6f4f0', ink: '#1a1a1a', sub: '#6a655e', accent: '#b4532a', empty: '#e2ded7' },
+    scrapbook: { bg: '#e9dcc5', ink: '#3b2a1c', sub: '#6b5540', accent: '#d8415d', empty: '#d8ccb8' },
+    contact: { bg: '#0b0b0b', ink: '#f4f1ea', sub: '#ff9d2e', accent: '#ff9d2e', empty: '#1f1f1f' },
+    blocks: { bg: '#fff6e6', ink: '#15131a', sub: '#15131a', accent: '#ff4d2e', empty: '#d9d2c5' },
+    desktop: { bg: '#1e8f8f', ink: '#101010', sub: '#101010', accent: '#1a2ea8', empty: '#d6d6d6' },
+    podium: { bg: '#191033', ink: '#ffffff', sub: '#cfc4f2', accent: '#ffcf3f', empty: '#33265c' },
+    profile: { bg: '#eef1f6', ink: '#141a26', sub: '#566074', accent: '#ff3d77', empty: '#d3d9e4' },
+  };
+  CARD_LAYOUTS.push(...MORE_LOOKS);
+  PHOTO_LAYOUTS.push(...MORE_LOOKS.map(([id]) => id));
+  RANKED_LAYOUTS.push('cover', 'podium');
+
+  function moreLookColors(layout, hue) {
+    const own = { ...MORE_LOOK_COLORS[layout] };
+    if (hue === null || layout === 'contact') return own;
+    if (hexLuminance(own.bg) > 0.4) return { ...own, bg: hslToHex(hue, 0.55, 0.9), accent: hslToHex(hue, 0.75, 0.42) };
+    return { ...own, bg: hslToHex(hue, 0.6, layout === 'desktop' ? 0.36 : 0.14), accent: layout === 'desktop' ? hslToHex(hue, 0.7, 0.26) : own.accent };
+  }
+
+  function solveMoreLook(layout, n, width, height, part) {
+    const area = (top, side, bottom) => ({ x: side, y: top, w: width - side * 2, h: height - top - bottom });
+    if (layout === 'cover') {
+      const rest = Math.max(0, n - 1);
+      const rows = rest > 7 ? 2 : 1;
+      const each = Math.ceil(rest / rows) || 1;
+      const w = Math.min(340, (width - 60 - (each - 1) * 10) / each);
+      const h = Math.min(w * 1.34, rows > 1 ? 210 : 330);
+      const strip = height - 74 - rows * h - (rows - 1) * 10;
+      const tiles = n ? [{ x: 0, y: 0, w: width, h: height }] : [];
+      for (let i = 0; i < rest; i++) tiles.push({ x: 30 + (i % each) * (w + 10), y: strip + Math.floor(i / each) * (h + 10), w, h });
+      return { width, height, top: 0, strip: rest ? strip : height - 74, tiles };
+    }
+    if (layout === 'clean') return { width, height, top: 196, caption: 66, tiles: fillRows(n, area(196, 56, 60), 26, 66, part) };
+    if (layout === 'scrapbook') return { width, height, top: 188, tiles: fillRows(n, area(188, 44, 60), 30, 0, part) };
+    if (layout === 'contact') return { width, height, top: 96, caption: 74, tiles: fillRows(n, area(134, 0, 0), 6, 74, part) };
+    if (layout === 'blocks') return { width, height, top: 118, tiles: fillRows(n, area(118, 0, 0), 0, 0, part) };
+    if (layout === 'desktop') return { width, height, top: 24, bar: 58, tiles: fillRows(n, area(24, 22, 80), 18, 0, part) };
+    if (layout === 'profile') {
+      const cols = n > 5 ? 2 : 1;
+      const rows = Math.max(1, Math.ceil(n / cols));
+      const gap = 16;
+      const top = 138;
+      const w = (width - 60 - gap * (cols - 1)) / cols;
+      const h = (height - top - 56 - gap * (rows - 1)) / rows;
+      const photo = w * (cols > 1 ? 0.56 : 0.62);
+      const tiles = Array.from({ length: n }, (_, i) => ({ x: 30 + (i % cols) * (w + gap), y: top + Math.floor(i / cols) * (h + gap), w: photo, h }));
+      return { width, height, top, photo, info: w - photo, tiles };
+    }
+    // The podium: second, first, third, and the others below
+    const rest = Math.max(0, n - 3);
+    const top = 184;
+    const low = rest ? Math.round((height - top) * (rest > 6 ? 0.36 : 0.26)) : 20;
+    const base = height - low - (rest ? 30 : 0);
+    const cols = Math.min(3, n);
+    const w = (width - 60 - (cols - 1) * 14) / (cols || 1);
+    const steps = [150, 104, 72];
+    const place = cols === 3 ? [1, 0, 2] : [0, 1, 2];
+    const tiles = Array.from({ length: cols }, (_, i) => {
+      const y = top + i * (base - top) * 0.09;
+      return { x: 30 + place[i] * (w + 14), y, w, h: base - steps[i] - y };
+    });
+    // One or two alone would be stretched across the whole card
+    const wide = Math.min(width - 60, rest * (low - 18) * 1.7);
+    tiles.push(...fillRows(rest, { x: (width - wide) / 2, y: base + 14, w: wide, h: low - 18 }, 10, 0, part));
+    return { width, height, top, steps, tiles };
+  }
+
+  // --- Ready-made cards ---
+  // Picking one sets all of these, so nothing of the one before stays behind. The shape, the texts
+  // and what the card shows are the person's own choice and stay as they are.
+  const PRESET_BASE = {
+    cardLayout: 'grid', photoSize: 'big', cardArrange: 'one', cardPictures: 3, cardTheme: 'violet', cardAccentFrame: 'none',
+    cardGap: 0, cardRound: 0, cardShare: 0, ...OWN_COLORS,
+    ...Object.fromEntries([...CARD_STYLE_KEYS].map((name) => [name, DEFAULT_SETTINGS[name]])),
+  };
+  delete PRESET_BASE.showNames;
+  const PRESET_GROUPS = [['clean', 'Clean'], ['cute', 'Cute'], ['bold', 'Bold'], ['dark', 'Dark'], ['retro', 'Retro'], ['soft', 'Soft']];
+  const palette = (id) => CARD_PALETTES.find((p) => p.id === id).values;
+  const preset = (name, groups, layout, how, colors, more = {}) => {
+    const [arrange, count] = how.split(' ');
+    const values = { ...PRESET_BASE, cardLayout: layout, cardArrange: arrange, ...(count ? { cardPictures: Number(count) } : {}), ...(colors ? palette(colors) : {}), ...more };
+    return { id: normalizeText(name).replace(/[^a-z0-9]+/g, '-'), name, groups: groups.split(' '), values };
+  };
+  const CARD_VERSIONS = [
+    preset('Music show, 3 side by side', 'bold', 'musicshow', 'side 3'),
+    preset('Photocards, main and small', 'cute', 'photocard', 'main 3'),
+    preset('Lookbook, film strip', 'clean', 'lookbook', 'film 4'),
+    preset('Photo wall, main and small', 'dark', 'wall', 'main 3'),
+    preset('Photocards, one each', 'cute', 'photocard', 'one'),
+    preset('Lookbook, 2 side by side', 'clean', 'lookbook', 'side 2'),
+    preset('Classic grid', 'dark', 'grid', 'one'),
+    preset('Tier list', 'dark', 'tierlist', 'one'),
+    // Clean
+    preset('Gallery', 'clean', 'clean', 'one'),
+    preset('Gallery, pairs', 'clean', 'clean', 'side 2', 'snow', { cardFont: 'grotesk' }),
+    preset('Museum arches', 'clean soft', 'clean', 'one', 'pearl', { cardCut: 'arch', cardFont: 'cinzel' }),
+    preset('Paper lookbook', 'clean soft', 'lookbook', 'main 3', 'paper', { cardFont: 'playfair', cardGap: 14 }),
+    preset('Fashion cover', 'clean bold', 'cover', 'one', '', { cardFont: 'abril' }),
+    preset('Quiet profiles', 'clean', 'profile', 'side 2', 'stone', { cardFont: 'grotesk', cardRound: 10 }),
+    preset('Black and white', 'clean dark', 'clean', 'side 2', 'snow', { cardFilter: 'bw', cardFont: 'bebas', cardMark: '#111111' }),
+    // Cute
+    preset('Scrapbook', 'cute retro', 'scrapbook', 'one'),
+    preset('Pink scrapbook', 'cute', 'scrapbook', 'one', 'bubblegum', { cardPattern: 'hearts', cardFont: 'pacifico' }),
+    preset('Bubblegum cards', 'cute', 'photocard', 'main 3', 'bubblegum', { cardPattern: 'hearts', cardGap: 12, cardFont: 'fredoka' }),
+    preset('Lilac stars', 'cute soft', 'photocard', 'side 2', 'lilac', { cardPattern: 'stars', cardFont: 'fredoka', cardGap: 10 }),
+    preset('Heart frames', 'cute', 'clean', 'one', 'peach', { cardCut: 'heart', cardFont: 'pacifico', cardPattern: 'dots' }),
+    preset('Mint stickers', 'cute', 'blocks', 'one', 'mint', { cardFont: 'fredoka', cardScoreStyle: 'burst' }),
+    preset('Lemon pop', 'cute bold', 'blocks', 'side 2', 'lemon', { cardFont: 'round', cardPattern: 'dots' }),
+    preset('Holo photocards', 'cute soft', 'photocard', 'one', 'holo', { cardPattern: 'sparkle', cardFinish: 'gloss', cardTilt: 2, cardGap: 18 }),
+    preset('Love letter', 'cute soft', 'scrapbook', 'side 2', 'peach', { cardFont: 'caveat', cardCut: 'stamp', cardFilter: 'soft' }),
+    // Bold
+    preset('Magazine cover', 'bold', 'cover', 'one'),
+    preset('Red issue', 'bold', 'cover', 'one', 'cherry', { cardFont: 'anton', cardFilter: 'punch' }),
+    preset('Color blocks', 'bold', 'blocks', 'one'),
+    preset('Podium', 'bold dark', 'podium', 'one'),
+    preset('Cherry podium', 'bold', 'podium', 'one', 'cherry', { cardFont: 'anton', cardPattern: 'rays' }),
+    preset('Cobalt stage', 'bold', 'musicshow', 'main 3', 'cobalt', { cardPattern: 'halftone', cardGap: 10 }),
+    preset('Tangerine poster', 'bold', 'wall', 'side 2', 'tangerine', { cardFont: 'anton', cardGap: 16, cardEdge: 24, cardCaps: true }),
+    preset('Duotone', 'bold', 'blocks', 'one', 'hotpink', { cardFilter: 'duo', cardFont: 'unbounded', cardMark: '#ffe14a' }),
+    preset('Slanted', 'bold', 'wall', 'one', 'ink', { cardCut: 'slant', cardGap: 10, cardEdge: 20, cardFont: 'bebas' }),
+    preset('Comic', 'bold cute', 'wall', 'main 3', 'lemon', { cardPattern: 'halftone', cardLine: 6, cardLineColor: '#111111', cardGap: 18, cardEdge: 18, cardFont: 'anton', cardScoreStyle: 'burst' }),
+    preset('Sunset show', 'bold soft', 'musicshow', 'side 2', 'sunset', { cardFont: 'righteous', cardGap: 10, cardRound: 14 }),
+    // Dark
+    preset('Midnight lookbook', 'dark', 'lookbook', 'main 3', 'midnight', { cardGap: 10 }),
+    preset('Gold premiere', 'dark', 'clean', 'one', 'coal', { cardFont: 'cinzel', cardFrame: 'double', cardLine: 2, cardLineColor: '#e0b04a' }),
+    preset('Black arches', 'dark', 'clean', 'one', 'ink', { cardCut: 'arch', cardFont: 'syne' }),
+    preset('Neon night', 'dark retro', 'clean', 'one', 'cyber', { cardFont: 'monoton', cardFrame: 'neon', cardGap: 4, cardLine: 4, cardLineColor: '#ff2fd0', cardRound: 16 }),
+    preset('Aurora profiles', 'dark', 'profile', 'side 2', 'aurora', { cardFont: 'syne', cardRound: 18, cardPattern: 'waves' }),
+    preset('Wine podium', 'dark', 'podium', 'one', 'wine', { cardFont: 'playfair', cardCut: 'arch' }),
+    preset('Backstage', 'dark', 'wall', 'main 3', 'ink', { cardPattern: 'photo', cardGap: 16, cardEdge: 26, cardRound: 14, cardShadow: 24 }),
+    preset('Noir', 'dark clean', 'cover', 'one', 'ink', { cardFilter: 'bw', cardFont: 'playfair', cardFinish: 'grain' }),
+    preset('Emerald', 'dark', 'lookbook', 'side 2', 'forest', { cardFont: 'abril', cardGap: 12, cardRound: 6 }),
+    // Retro
+    preset('Film roll', 'retro dark', 'contact', 'one'),
+    preset('Film roll, three each', 'retro dark', 'contact', 'side 3', '', { cardFilter: 'film' }),
+    preset('Desktop', 'retro cute', 'desktop', 'one'),
+    preset('Pink desktop', 'retro cute', 'desktop', 'side 2', 'hotpink', { cardFont: 'vt323', cardInk: '#3a0a24', cardMark: '#d6127a', cardPattern: 'checks' }),
+    preset('Pixel game', 'retro dark', 'desktop', 'one', 'plum', { cardFont: 'pixel', cardFinish: 'lines', cardInk: '#1c0b2b', cardMark: '#7a2fd0' }),
+    preset('Terminal', 'retro dark', 'profile', 'one', 'matrix', { cardFont: 'vt323', cardFinish: 'lines', cardFrame: 'line' }),
+    preset('Disco', 'retro bold', 'podium', 'one', 'plum', { cardFont: 'righteous', cardPattern: 'rays', cardCut: 'oval' }),
+    preset('Old album', 'retro soft', 'scrapbook', 'one', 'pearl', { cardFilter: 'sepia', cardFont: 'pen' }),
+    preset('VHS', 'retro dark', 'wall', 'side 2', 'ink', { cardFont: 'vt323', cardFinish: 'lines', cardFilter: 'cool', cardGap: 8 }),
+    preset('Light leak', 'retro soft', 'lookbook', 'one', 'paper', { cardFilter: 'faded', cardFinish: 'leak', cardFont: 'grotesk', cardGap: 14, cardEdge: 14 }),
+    preset('Postage', 'retro clean', 'clean', 'one', 'butter', { cardCut: 'stamp', cardFont: 'cinzel', cardScoreStyle: 'stamp' }),
+    // Soft
+    preset('Cloud', 'soft clean', 'clean', 'side 2', 'sky', { cardRound: 26, cardFont: 'fredoka', cardShadow: 26 }),
+    preset('Peach cover', 'soft', 'cover', 'one', 'peach', { cardFilter: 'warm', cardFont: 'pacifico', cardInk: '#ffffff' }),
+    preset('Ovals', 'soft clean', 'clean', 'one', 'mint', { cardCut: 'oval', cardFont: 'playfair' }),
+    preset('Butter cards', 'soft cute', 'photocard', 'one', 'butter', { cardPattern: 'grid', cardFont: 'caveat', cardGap: 14 }),
+    preset('Dreamy', 'soft', 'wall', 'main 3', 'holo', { cardFilter: 'pink', cardGap: 18, cardEdge: 26, cardRound: 24, cardFont: 'pacifico', cardPattern: 'sparkle' }),
+    preset('Ocean grid', 'soft bold', 'wall', 'one', 'ocean', { cardGap: 20, cardEdge: 26, cardRound: 30, cardFont: 'fredoka', cardPattern: 'waves', cardScoreStyle: 'circle' }),
+  ];
+  const STARRED_FIRST = CARD_VERSIONS.slice(0, 8).map((v) => v.id);
+  const MAX_CARD_PRESETS = 60;
+
+  const plainObject = (x) => Boolean(x) && typeof x === 'object' && !Array.isArray(x);
+
+  // Own ready-made cards and stars, whatever was stored. The first time, the saved versions come along.
+  function tidyPresets(out) {
+    const from = Array.isArray(out.cardPresets) ? out.cardPresets
+      : (Array.isArray(out.setups) ? out.setups : []).map((x, i) => ({ id: `mine-${i}`, name: x.name, values: x.values }));
+    const seen = new Set();
+    out.cardPresets = from.filter((x) => plainObject(x) && plainObject(x.values) && typeof x.name === 'string' && x.name.trim()).map((x, i) => {
+      let id = typeof x.id === 'string' && x.id ? x.id : `mine-${i}`;
+      while (seen.has(id)) id += '-';
+      seen.add(id);
+      return { id, name: x.name.trim().slice(0, 40), values: pickSetupValues(x.values, CARD_SETUP_KEYS), ...(plainObject(x.places) ? { places: x.places } : {}) };
+    }).filter((x) => Object.keys(x.values).length > 0).slice(0, MAX_CARD_PRESETS);
+    // One saved before a style existed never had it
+    for (const x of out.cardPresets) x.values = { ...PRESET_BASE, ...x.values };
+    out.cardStars = Array.isArray(out.cardStars) ? [...new Set(out.cardStars.filter((id) => typeof id === 'string'))] : [...STARRED_FIRST];
+    if (typeof out.cardPreset !== 'string') out.cardPreset = '';
+  }
+
+  // --- What was placed by hand, kept with an own card ---
+  // Members differ from stage to stage, so they are kept by their number on the card.
+  function takePlaces(edits, key, people) {
+    const tiles = {};
+    const parts = {};
+    for (const [id, box] of Object.entries(edits.tiles[key] || {})) {
+      const at = people.indexOf(id);
+      if (at >= 0) tiles[at] = box;
+    }
+    for (const [name, change] of Object.entries(edits.parts[key] || {})) {
+      const [word, id] = name.split(':');
+      const at = people.indexOf(id);
+      if (!id) parts[name] = change;
+      else if (at >= 0) parts[`${word}:${at}`] = change;
+    }
+    const extras = edits.extras.filter((x) => typeof x.text === 'string');
+    if (!Object.keys(tiles).length && !Object.keys(parts).length && !extras.length) return null;
+    return JSON.parse(JSON.stringify({ key, tiles, parts, extras }));
+  }
+
+  // The other way round. Texts of an earlier ready-made card make room, the person's own stay.
+  function putPlaces(edits, places, people, newId) {
+    const copy = JSON.parse(JSON.stringify(places));
+    const tiles = {};
+    const parts = {};
+    for (const [at, box] of Object.entries(copy.tiles || {})) if (people[at]) tiles[people[at]] = box;
+    for (const [name, change] of Object.entries(copy.parts || {})) {
+      const [word, at] = name.split(':');
+      if (at === undefined) parts[name] = change;
+      else if (people[at]) parts[`${word}:${people[at]}`] = change;
+    }
+    edits.tiles[copy.key] = tiles;
+    edits.parts[copy.key] = parts;
+    const extras = (Array.isArray(copy.extras) ? copy.extras : []).filter((x) => x && typeof x.text === 'string');
+    edits.extras = [...edits.extras.filter((x) => !x.preset && !extras.some((n) => n.text === x.text)), ...extras.map((x) => ({ ...x, id: newId(), preset: true }))];
+  }
+
+  // --- Shuffle ---
+  const SHUFFLE_LOCKS = [['look', 'Look'], ['pictures', 'Pictures'], ['colors', 'Colors'], ['letters', 'Lettering'], ['style', 'Style']];
+  const LOCK_KEYS = {
+    look: ['cardLayout', 'photoSize'],
+    pictures: ['cardArrange', 'cardPictures', 'cardShare'],
+    colors: ['cardTheme', 'customThemeBg', 'customThemeAccent', 'cardLineColor', ...Object.keys(OWN_COLORS)],
+    letters: ['cardFont', 'cardCaps', 'cardTextSize'],
+  };
+
+  // A new card made at random, but never with more than a few loud things at once
+  function shuffleCard(now, locked = [], random = Math.random) {
+    const any = (list) => list[Math.floor(random() * list.length)];
+    const chance = (p) => random() < p;
+    const options = (name) => SETTING_OPTIONS[name].slice(1).map(([id]) => id);
+    const next = { ...PRESET_BASE };
+    next.cardLayout = any(CARD_LAYOUTS.map(([id]) => id).filter((id) => !['solo', 'tierlist', 'frames', now.cardLayout].includes(id)));
+    next.cardArrange = any(['one', 'one', 'side', 'side', 'main', 'film']);
+    next.cardPictures = next.cardArrange === 'side' ? any([2, 2, 3]) : any([3, 3, 4]);
+    if (chance(0.88)) Object.assign(next, any(CARD_PALETTES.filter((p) => p.values.cardBack !== now.cardBack)).values);
+    if (chance(0.85)) next.cardFont = any(options('cardFont').filter((id) => id !== now.cardFont));
+    const open = !['photocard', 'scrapbook', 'cover', 'contact', 'blocks', 'desktop'].includes(next.cardLayout);
+    if (open && chance(0.6)) Object.assign(next, { cardGap: any([10, 16, 24]), cardEdge: any([0, 18, 30]), cardRound: any([0, 0, 12, 26]) });
+    const loud = [
+      () => { next.cardPattern = any(options('cardPattern').slice(1)); if (open && !next.cardGap) next.cardGap = 18; },
+      () => { next.cardPattern = any(['dots', 'halftone', 'stripes', 'waves', 'sparkle', 'photo']); if (open && !next.cardGap) next.cardGap = 18; },
+      () => { next.cardFilter = any(options('cardFilter')); },
+      () => { if (['clean', 'wall', 'podium', 'profile', 'lookbook'].includes(next.cardLayout)) { next.cardCut = any(options('cardCut').filter((id) => id !== 'heart' || next.cardLayout === 'clean')); next.cardRound = 0; if (!next.cardGap) next.cardGap = 12; } },
+      () => { if (['clean', 'scrapbook', 'profile', 'podium', 'grid'].includes(next.cardLayout)) next.cardFrame = any(options('cardFrame')); },
+      () => { next.cardFinish = any(options('cardFinish')); },
+      () => { next.cardScoreStyle = any(options('cardScoreStyle')); },
+      () => { if (open) Object.assign(next, { cardLine: any([3, 6]), cardGap: next.cardGap || 16 }); },
+      () => { if (open) Object.assign(next, { cardTilt: any([1, 2, 3]), cardGap: Math.max(20, next.cardGap), cardShadow: 24 }); },
+    ];
+    for (let left = any([1, 2, 2, 3]); left > 0; left--) loud.splice(Math.floor(random() * loud.length), 1)[0]();
+    for (const lock of locked) {
+      const names = LOCK_KEYS[lock] || Object.keys(PRESET_BASE).filter((name) => !Object.values(LOCK_KEYS).flat().includes(name));
+      for (const name of names) if (name in next) next[name] = now[name];
+    }
+    return next;
   }
   /* __KFR_CORE_END__ */
 
@@ -6513,6 +6897,47 @@
     .vers [aria-pressed="true"] .mini { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px #ffffff; }
     .vers .own { display: grid; grid-template-columns: 1fr auto; align-items: end; }
     .fr .vers .own .flat { width: auto; padding: 0 6px; min-height: 26px; }
+    .fr .vers .pick-top { display: grid; gap: 6px; }
+    .fr .vers .pick-top button { display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; min-height: 34px; padding: 0 8px 0 10px; background: var(--up); color: var(--ink); }
+    .fr .vers .pick-top button:hover { background: var(--up2); }
+    .fr .vers .pick-top button.go { background: var(--ink); color: #161616; }
+    .fr .vers .pick-top .keep, .fr .pick-save .keep { background: #ecca66; color: #161616; padding: 7px 10px; line-height: 1.25; }
+    .fr .own .star { font-size: 16px; line-height: 1; }
+    .fr .own .star { background: none; }
+    .fr .own .star.on { color: #ecca66; }
+
+    /* All presets */
+    .cardv.is-picking { grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); }
+    .pick { display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; gap: 10px; padding: 10px 0 10px 12px; min-height: 0; border-right: 1px solid #000000; }
+    .pick-head, .pick .shuf, .pick-save { padding-right: 12px; }
+    .shuf .sub { font-size: 13px; }
+    .pick-save > input { flex: 1 1 200px; }
+    .pick-grid { overflow: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 16px 12px; align-content: start; padding: 4px 12px 12px 4px; scrollbar-width: thin; scrollbar-color: #555555 transparent; }
+    .pick-grid > p { grid-column: 1 / -1; padding: 40px 0; text-align: center; }
+    .pick .own { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; align-content: start; }
+    .fr .pick .own > button:first-child { padding: 0; background: none; display: grid; gap: 7px; color: var(--sub); font-size: 13px; line-height: 1.25; text-align: left; grid-column: 1 / -1; grid-row: 1; padding-right: 30px; }
+    .fr .pick .own > button:first-child .mini { margin-right: -30px; }
+    .fr .pick .own > button:first-child:hover { color: var(--ink); }
+    .fr .pick .own > button:first-child:hover .mini { box-shadow: 0 0 0 2px #777777; }
+    .fr .pick .own > button:first-child[aria-pressed="true"] { color: #ffffff; }
+    .fr .pick .own > button:first-child[aria-pressed="true"] .mini { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px #ffffff; }
+    .fr .pick .own .flat { grid-column: 2; grid-row: 1; padding: 0 6px; min-height: 24px; margin-bottom: -4px; z-index: 1; }
+    .own > .mini, .own > input { grid-column: 1 / -1; }
+
+    /* Choices shown the way they look */
+    .fr .opts h3 b { color: var(--ink); font-weight: 500; margin-left: 8px; }
+    .chips { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
+    .fr .chips button { padding: 0; min-height: 0; aspect-ratio: 1; overflow: hidden; border-radius: 6px; background: var(--up); }
+    .fr .chips [aria-pressed="true"] { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px #ffffff; }
+    .chips :is(canvas, img) { display: block; width: 100%; height: 100%; object-fit: cover; }
+    .chips .tinted { position: relative; display: block; width: 100%; height: 100%; isolation: isolate; }
+    .chips .tinted i { position: absolute; inset: 0; }
+    .chips.colors { grid-template-columns: repeat(8, 1fr); margin-bottom: 6px; }
+    .chips.colors i { display: grid; place-items: center; width: 100%; height: 100%; background: linear-gradient(160deg, var(--a), var(--b)); }
+    .chips.colors b { width: 62%; height: 62%; border-radius: 50%; background: linear-gradient(90deg, var(--i) 50%, var(--m) 50%); }
+    .fonts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+    .fr .fonts button { padding: 0 4px; min-height: 40px; overflow: hidden; white-space: nowrap; color: var(--ink); background: var(--up); line-height: 1.1; }
+    .fr .fonts [aria-pressed="true"] { background: #ffffff; color: #161616; }
     .prev { container-type: size; margin: 12px; display: grid; place-items: center; }
     .sheet { position: relative; width: min(100cqw, calc(100cqh * var(--w) / var(--h))); aspect-ratio: var(--w) / var(--h); }
     .prev.is-tall { overflow: auto; place-items: start center; scrollbar-color: #555555 transparent; }
@@ -6707,6 +7132,10 @@
       .prev { height: 118vw; flex: none; margin: 8px; width: calc(100% - 16px); }
       .vers { display: flex; order: 2; overflow-x: auto; }
       .vers > * { flex: 0 0 96px !important; }
+      .cardv.is-picking .pick { order: 2; border: 0; padding: 8px; display: flex; flex-direction: column; }
+      .pick .seg { overflow-x: auto; max-width: 100%; }
+      .pick-grid { grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); overflow: visible; }
+      .chips { grid-template-columns: repeat(8, 1fr); }
       .opts { order: 3; }
       .home { padding: 12px 12px 32px; }
       .home .new { grid-template-columns: 1fr; padding: 0 0 16px; gap: 14px; }
@@ -9385,7 +9814,7 @@
     Object.assign(view, {
       at: '', done: false, burst: true, grid: false, filter: 'all', picked: new Set(), lastPicked: '',
       full: false, zoom: false, zoomAt: '50% 50%', who: '', shot: '', look: 'one', spot: null, free: false, typeNow: false, page: 0,
-      startedAt: 0, presses: 0, seconds: 0, addingTag: false,
+      startedAt: 0, presses: 0, seconds: 0, addingTag: false, gallery: false, renaming: '',
     });
   }
   resetView();
@@ -9832,7 +10261,7 @@
       h('div', { className: 'fr-helpgrid' },
         table('Sort', [['1 to 9', 'Give the outlined pictures to a member'], ['Shift + number', 'Only this shot, or the whole burst when bursts are off'], ['0', 'Group picture'], ['X', 'Skip. Skipped pictures are kept'], ['← or →', 'Shot by shot'], ['↑ or ↓', 'Burst by burst'], ['Space', 'Put it on the card'], ['B', 'Whole bursts on or off'], ['G', 'Grid, to select many at once'], ['Backspace', 'Back to unsorted']]),
         table('Rate', [['1 to 0', 'Score. 0 is 10'], ['8 then 5', 'Makes 8.5'], ['↑ or ↓', 'Half a point'], ['← or →', 'Pictures of this member'], ['Space', 'Put it on the card'], ['M', 'Make it the main picture'], ['C', 'Compare two pictures'], ['V', 'See all pictures'], ['Q to K', 'Tags'], ['L', 'Favorite'], ['N', 'Note'], ['Backspace', 'Clear the score']]),
-        table('Card', [['← or →', 'Other versions, or other pictures for the one you clicked'], ['1 to 5', 'Pictures of each member'], ['M', 'Trade places or move freely'], ['A', 'Add text'], ['Del', 'Hide or take off what you clicked'], ['Arrows', 'Move it a little. Shift moves it more'], ['+ or -', 'Bigger or smaller'], ['[ or ]', 'To the back or front'], ['T', 'Group picture on top'], ['O', 'One card per member'], ['Enter', 'Copy the picture'], ['S', 'Save the PNG']]),
+        table('Card', [['P', 'All presets'], ['R', 'Shuffle'], ['← or →', 'Other presets, or other pictures for the one you clicked'], ['1 to 5', 'Pictures of each member'], ['M', 'Trade places or move freely'], ['A', 'Add text'], ['Del', 'Hide or take off what you clicked'], ['Arrows', 'Move it a little. Shift moves it more'], ['+ or -', 'Bigger or smaller'], ['[ or ]', 'To the back or front'], ['T', 'Group picture on top'], ['O', 'One card per member'], ['Enter', 'Copy the picture'], ['S', 'Save the PNG']]),
         table('Everywhere', [['Enter', 'The next step'], ['Z', 'Undo'], ['Shift + Z', 'Redo'], ['F', 'Full screen'], ['/ or Ctrl + K', 'Find anything'], ['Esc', 'Back out of what is open']])),
       h('p', { className: 'sub', text: 'Click a picture to zoom in. Right-click it for a menu. Drag pictures from the strip or the grid onto a member. On the card, drag to trade places and click anything to change it.' })
     );
@@ -9860,7 +10289,9 @@
       add('Go to Card', () => goTo('card'));
       add('Edit song, show, date and members', () => goTo('stage'));
       add('Grid of all pictures', inStep('sort', () => showGrid(true)), 'G');
-      for (const v of CARD_VERSIONS) add(`Card: ${v.name}`, inStep('card', () => useVersion(v)));
+      add('All card presets', inStep('card', () => openGallery()), 'P');
+      add('Shuffle the card', inStep('card', shuffle), 'R');
+      for (const v of everyVersion()) add(`Card: ${v.name}`, inStep('card', () => useVersion(v)));
       add('One card per member', inStep('card', () => setCard({ cardEach: !settings.cardEach })), 'O');
       add('Move things freely on the card', inStep('card', () => setFree(true)), 'M');
       add('Add text to the card', inStep('card', addText), 'A');
@@ -10019,6 +10450,7 @@
   // What Escape does here, or null
   function escapeFrom() {
     if (view.spot) return () => { view.spot = null; renderActiveTab(); };
+    if (activeTab === 'card' && view.gallery) return () => openGallery(false);
     if (view.zoom) return () => { view.zoom = false; renderActiveTab(); };
     if (view.full) return () => setFullScreen(false);
     if (activeTab === 'sort' && view.grid) return view.picked.size ? () => { view.picked.clear(); renderActiveTab(); } : () => showGrid(false);
@@ -10071,6 +10503,7 @@
   }
 
   async function renderCard(session, settings, rosterName, { scale = 1, small = false } = {}) {
+    await loadCardFont(settings.cardFont);
     if (document.fonts && document.fonts.ready) {
       await document.fonts.ready;
     }
@@ -10087,7 +10520,7 @@
       : orderedMembers.filter((m) => Boolean(m.frameId));
 
     setTierCuts(settings.tierCuts);
-    const theme = resolveCardTheme(settings);
+    const theme = gridTheme(settings);
     const layout = solveGrid(visibleMembers.length, cardShape(settings), settings.cardColumns);
     const { preset } = layout;
     const tiles = placeTiles(layout.tiles, visibleMembers.map((m) => m.id), settings, preset.width, preset.height);
@@ -10106,6 +10539,8 @@
     theme.bg.forEach((color, i) => bgGrad.addColorStop(i / 2, color));
     ctx.fillStyle = bgGrad;
     ctx.fillRect(0, 0, preset.width, preset.height);
+    const pictures = await loadCardPictures(session, visibleMembers.map((m) => m.id), settings, small);
+    drawPattern(ctx, settings.cardPattern, preset.width, preset.height, { ink: theme.text, accent: theme.accent }, (settings.cardPatternPower || 100) / 100, firstPicture(pictures));
 
     // Optional card accent frame
     const accentFrame = normalizeAccentFrame(settings.cardAccentFrame);
@@ -10227,18 +10662,22 @@
       }, { x: pillX, y: pillY, w: pillW, h: pillH });
     }
 
-    const pictures = await loadCardPictures(session, visibleMembers.map((m) => m.id), settings, small);
-
     // Draw member tiles
     eachTile(ctx, settings, tiles, visibleMembers.map((m) => m.id), (tile, i) => {
       const member = visibleMembers[i];
       const round = settings.cardRound || 20;
       const tier = scoreToTier(member.score);
       // Tier colors would give the scores away when they are hidden
+      const outline = (inset) => {
+        const b = { x: tile.x + inset, y: tile.y + inset, w: tile.w - inset * 2, h: tile.h - inset * 2 };
+        if (settings.cardCut === 'none') roundRectPath(ctx, b.x, b.y, b.w, b.h, round);
+        else cutPath(ctx, settings.cardCut, b);
+      };
       const borderColor = !settings.showScores || !tier ? tierBorderColor(null) : tier === 'A' ? theme.accent : tierBorderColor(tier);
 
+      if (settings.cardShadow) drawCut(ctx, { ...settings, cardLine: 0, cardRound: round }, tile, '', () => {});
       ctx.save();
-      roundRectPath(ctx, tile.x, tile.y, tile.w, tile.h, round);
+      outline(0);
       ctx.clip();
 
       if (!drawPictures(ctx, pictures.get(member.id), tile, settings, member.id)) {
@@ -10262,7 +10701,7 @@
       ctx.fillRect(tile.x, tile.y + tile.h - gradH, tile.w, gradH);
 
       // Rating badge (top-right inside tile)
-      if (settings.showScores) {
+      if (settings.showScores && settings.cardScoreStyle === 'own') {
         const badgeText = formatRatingDisplay(member.score, settings.ratingMode);
         const badgeSize = clamp(Math.round(tile.w * 0.16), 36, 56);
         const bx = tile.x + tile.w - badgeSize - 12;
@@ -10302,10 +10741,12 @@
       ctx.restore();
 
       // Tile border
-      roundRectPath(ctx, tile.x + 1.5, tile.y + 1.5, tile.w - 3, tile.h - 3, round);
-      ctx.lineWidth = 3;
-      ctx.strokeStyle = borderColor;
+      const line = settings.cardLine || 3;
+      outline(line / 2);
+      ctx.lineWidth = line;
+      ctx.strokeStyle = settings.cardLineColor || borderColor;
       ctx.stroke();
+      if (settings.showScores && tier) drawScoreOn(ctx, member.id, formatRatingDisplay(member.score, settings.ratingMode), settings, tile, theme.accent);
     });
 
     // Footer
@@ -10366,7 +10807,7 @@
       ctx.restore();
     }
 
-    await drawExtras(ctx, session, settings, preset.width, preset.height, theme.text, small);
+    await drawExtras(ctx, session, settings, preset.width, preset.height, theme.text, small, theme.accent);
     return canvas;
   }
 
@@ -10430,6 +10871,7 @@
   // for parts with a background. Without one, the letters themselves are the box.
   function wireCanvas(ctx, settings) {
     const { canvas } = ctx;
+    ctx.stopLettering = wireLettering(ctx, settings);
     Object.assign(canvas, { spots: [], tiles: [], parts: [], extras: [], rows: [] });
     const own = (settings.edits && settings.edits.parts[cardKeyOf(settings)]) || {};
     const paint = ctx.fillText.bind(ctx);
@@ -10462,7 +10904,7 @@
     };
     ctx.part = (key, fields, draw, box) => {
       const e = own[key] || {};
-      if (e.hide) return;
+      if (e.hide || (!settings.showNames && fields.join() === 'name')) return;
       if (e.x || e.y) {
         // Something moved goes on top of everything, or it could end up behind a picture
         const state = Object.fromEntries(['font', 'fillStyle', 'textAlign', 'textBaseline', 'letterSpacing', 'globalAlpha'].map((name) => [name, ctx[name]]));
@@ -10505,6 +10947,8 @@
     };
   }
 
+  const TILTS = [-1, 0.8, -0.6, 1, -0.85];
+
   // Draws the members' boxes from back to front, each turned the way it was put
   function eachTile(ctx, settings, tiles, ids, draw, first = 0) {
     const own = (settings.edits && settings.edits.tiles[cardKeyOf(settings)]) || {};
@@ -10513,7 +10957,9 @@
     for (const i of order) {
       const t = tiles[i];
       ctx.save();
-      const turn = (own[ids[i]] && own[ids[i]].turn) || 0;
+      // The members lean one after the other, but a box that was moved keeps the turn it got then
+      const lean = settings.cardTilt && !(settings.cardLayout === 'cover' && i === 0) ? settings.cardTilt * TILTS[i % TILTS.length] * Math.min(1, 460 / t.w) : 0;
+      const turn = own[ids[i]] ? own[ids[i]].turn || 0 : lean;
       if (turn) {
         ctx.translate(t.x + t.w / 2, t.y + t.h / 2);
         ctx.rotate((turn * Math.PI) / 180);
@@ -10526,23 +10972,34 @@
   }
 
   // Draws a picture into a box: cropped, then turned, mirrored and colored the way it was set
-  function paintPicture(ctx, image, crop, fix, b, round) {
+  function paintPicture(ctx, image, crop, fix, b, settings) {
+    const round = settings.cardRound || 0;
+    const filter = CARD_FILTERS[settings.cardFilter];
     const sr = sourceRect(image.width, image.height, b.w / b.h, crop);
     const f = normalizeFix(fix);
     const plain = sameValue(f, NO_FIX);
-    if (plain && !round) {
+    if (plain && !round && !filter) {
       ctx.drawImage(image, sr.sx, sr.sy, sr.sw, sr.sh, b.x, b.y, b.w, b.h);
       return;
     }
     ctx.save();
     roundRectPath(ctx, b.x, b.y, b.w, b.h, round);
     ctx.clip();
-    if (f.light !== 1 || f.contrast !== 1 || f.color !== 1) ctx.filter = `brightness(${f.light}) contrast(${f.contrast}) saturate(${f.color})`;
+    const effects = [(f.light !== 1 || f.contrast !== 1 || f.color !== 1) && `brightness(${f.light}) contrast(${f.contrast}) saturate(${f.color})`, filter && filter.css].filter(Boolean);
+    if (effects.length) ctx.filter = effects.join(' ');
     ctx.translate(b.x + b.w / 2, b.y + b.h / 2);
     ctx.rotate((f.turn * Math.PI) / 180);
     const k = coverTurn(f.turn, b.w, b.h);
     ctx.scale(f.flip ? -k : k, k);
     ctx.drawImage(image, sr.sx, sr.sy, sr.sw, sr.sh, -b.w / 2, -b.h / 2, b.w, b.h);
+    if (filter && filter.wash) {
+      const [color, mode, alpha] = filter.wash;
+      ctx.filter = 'none';
+      ctx.globalCompositeOperation = mode;
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = color === 'mark' ? settings.cardMark || '#ff5c93' : color;
+      ctx.fillRect(-b.w / 2, -b.h / 2, b.w, b.h);
+    }
     ctx.restore();
   }
 
@@ -10554,7 +11011,7 @@
     const boxes = splitPictures(howFor(settings, place).arrange, pictures.length, box, gap, settings.cardShare / 100 || undefined);
     pictures.slice(0, boxes.length).forEach(({ id, image, crop }, i) => {
       const b = boxes[i];
-      paintPicture(ctx, image, crop, settings.edits && settings.edits.fix[id], b, settings.cardRound || 0);
+      paintPicture(ctx, image, crop, settings.edits && settings.edits.fix[id], b, settings);
       if (ctx.canvas.spots) ctx.canvas.spots.push({ place, i, id, ...boxOnCard(ctx, b), shape: b.w / b.h });
     });
     return true;
@@ -10562,17 +11019,22 @@
 
   // --- Text and pictures added by hand ---
   const extraFont = (font, px) => ({
-    bold: `italic 900 ${px}px "KFR Barlow", ${FONT_STACK}`,
+    bold: boldFont(px),
     serif: `400 ${px}px "KFR Bodoni", ${FONT_STACK}`,
-    round: `400 ${px}px "KFR Jua", ${FONT_STACK}`,
     pen: `400 ${px}px "KFR Pen", ${FONT_STACK}`,
-  }[font] || `700 ${px}px ${FONT_STACK}`);
+  }[font] || (font && font !== 'plain' && CARD_FONTS[font] ? cardFontAt(font, px) : `700 ${px}px ${FONT_STACK}`));
 
-  async function drawExtras(ctx, session, settings, width, height, ink, small) {
+  // For the blurred background: the first picture on the card
+  const firstPicture = (pictures) => ([...pictures.values()].flat()[0] || {}).image || null;
+
+  async function drawExtras(ctx, session, settings, width, height, ink, small, accent) {
+    drawFinish(ctx, settings.cardFinish, width, height);
+    drawFrame(ctx, settings.cardFrame, width, height, accent);
     ctx.finishParts();
+    ctx.stopLettering();
     const extras = settings.edits ? settings.edits.extras : [];
     if (!extras.length) return;
-    await loadLookFonts(window);
+    await Promise.all([loadLookFonts(window), ...extras.map((x) => loadCardFont(x.font))]);
     for (const x of extras) {
       const image = x.picture ? await cardImage(x.picture, small) : null;
       if (x.picture && !image) continue;
@@ -10587,7 +11049,7 @@
           ctx.fillStyle = x.color || '#ffffff';
           ctx.fillRect(-w / 2 - edge, -h / 2 - edge, w + edge * 2, h + edge * 2);
         }
-        paintPicture(ctx, image, cropOf(session, x.picture), settings.edits.fix[x.picture], { x: -w / 2, y: -h / 2, w, h }, settings.cardRound || 0);
+        paintPicture(ctx, image, cropOf(session, x.picture), settings.edits.fix[x.picture], { x: -w / 2, y: -h / 2, w, h }, settings);
       } else {
         const px = (x.size || 0.06) * width;
         const lines = (x.text || ' ').split('\n');
@@ -10644,7 +11106,7 @@
 
   // scale 2 draws the same card with twice the pixels each way. soloId picks the member for 'solo'.
   async function renderLookCard(session, settings, rosterName, { scale = 1, soloId = '', small = false } = {}) {
-    await loadLookFonts(window);
+    await Promise.all([loadLookFonts(window), loadCardFont(settings.cardFont)]);
     setTierCuts(settings.tierCuts);
     const layoutKey = settings.cardLayout;
     const all = session.order.map((id) => (session.members[id] ? { id, ...session.members[id] } : null)).filter(Boolean);
@@ -10691,11 +11153,8 @@
       }
     }
     const pal = lookPalette(layoutKey, hue);
-    if (settings.cardBack) pal.bg = settings.cardBack;
-    if (settings.cardInk) pal.ink = pal.sub = settings.cardInk;
-    if (settings.cardMark) pal.accent = settings.cardMark;
-    ctx.fillStyle = pal.bg;
-    ctx.fillRect(0, 0, layout.width, layout.height);
+    ownColors(pal, settings);
+    drawBack(ctx, layout.width, layout.height, pal, settings, firstPicture(pictures));
     ctx.textBaseline = 'alphabetic';
     if (groupPicture) eachTile(ctx, settings, [layout.groupBox], [GROUP_PILE], (t) => drawPictures(ctx, pictures.get(GROUP_PILE), t, settings, GROUP_PILE));
 
@@ -10705,8 +11164,12 @@
     const handle = settings.handle ? `@${settings.handle.replace(/^@/, '')}` : '';
     const card = {
       // Draws every member's box, or those from `first` on
-      tiles: (draw, first = 0) => eachTile(ctx, settings, layout.tiles, places, (t, i) => draw(ranked[i], i, t), first),
-      ctx, layout, ranked, pal, stats, settings, title,
+      tiles: (draw, first = 0) => eachTile(ctx, settings, layout.tiles, places, (t, i) => {
+        draw(ranked[i], i, t);
+        if (i || layoutKey !== 'cover') card.mark(ranked[i].member, t);
+      }, first),
+      mark: (m, t) => drawScoreOn(ctx, m.id, card.anyScore(m), settings, t, pal.accent),
+      ctx, layout, ranked, pal, stats, settings, title, first: firstPicture(pictures),
       group: meta.song ? group : '',
       show: meta.show || '',
       date: longDate(meta.date),
@@ -10714,7 +11177,9 @@
       credit: [settings.cardFooter ? settings.cardFooter.trim() : '', handle, settings.showVideoUrlOnCard && session.videoId ? `youtu.be/${videoOf(session.videoId)}` : ''].filter(Boolean).join(' · '),
       average: settings.showAverage && settings.showScores && stats.average !== null ? `Average ${stats.average.toFixed(1)}` : '',
       mvp: settings.showMvp && settings.showScores && stats.mvpNames.length ? `MVP ${stats.mvpNames.join(', ')}` : '',
-      scoreOf: (m) => (settings.showScores && normalizeScore(m.score) !== null ? formatRatingDisplay(m.score, settings.ratingMode) : ''),
+      anyScore: (m) => (settings.showScores && normalizeScore(m.score) !== null ? formatRatingDisplay(m.score, settings.ratingMode) : ''),
+      // Empty when a score mark takes its place
+      scoreOf: (m) => (settings.cardScoreStyle === 'own' ? card.anyScore(m) : ''),
       noteOf: (m) => (settings.showNotesOnCard ? m.note || (Array.isArray(m.tags) ? m.tags.join(', ') : '') : ''),
       // The whole picture, never cropped
       frame: (m, box) => {
@@ -10727,9 +11192,10 @@
         const k = Math.min(box.w / image.width, box.h / image.height);
         const w = image.width * k;
         const h = image.height * k;
-        drawPictures(ctx, [{ ...list[0], crop: null }], { x: box.x + (box.w - w) / 2, y: box.y + (box.h - h) / 2, w, h }, settings, m.id);
+        const at = { x: box.x + (box.w - w) / 2, y: box.y + (box.h - h) / 2, w, h };
+        drawCut(ctx, settings, at, pal.ink, () => drawPictures(ctx, [{ ...list[0], crop: null }], at, settings, m.id));
       },
-      photo: (m, box) => {
+      photo: (m, box) => drawCut(ctx, settings, box, pal.ink, () => {
         if (drawPictures(ctx, pictures.get(m.id), box, settings, m.id)) return;
         ctx.fillStyle = pal.empty;
         ctx.fillRect(box.x, box.y, box.w, box.h);
@@ -10738,9 +11204,10 @@
         ctx.textAlign = 'center';
         fitText(ctx, 'No photo', box.x + box.w / 2, box.y + box.h / 2, box.w - 16, 24, (px) => `600 ${px}px ${FONT_STACK}`, 10);
         ctx.textAlign = 'left';
-      },
+      }),
     };
     const draw = {
+      ...MORE_LOOK_DRAWERS,
       lookbook: big ? drawLookbookBig : drawLookbook,
       photocard: big ? drawPhotocardsBig : drawPhotocards,
       musicshow: big ? drawMusicShowBig : drawMusicShow,
@@ -10749,7 +11216,7 @@
       frames: drawFullFrames,
     }[layoutKey];
     draw(card);
-    await drawExtras(ctx, session, settings, layout.width, layout.height, pal.ink, small);
+    await drawExtras(ctx, session, settings, layout.width, layout.height, pal.ink, small, pal.accent);
     return canvas;
   }
 
@@ -10854,7 +11321,7 @@
     ctx.stroke();
     ctx.fillStyle = color;
     ctx.fill();
-    ctx.fillStyle = '#ffffff';
+    ctx.fillStyle = hexLuminance(normalizeHexColor(color, '#000000')) > 0.5 ? '#23345f' : '#ffffff';
     ctx.font = font(score.length > 3 ? 29 : 35);
     ctx.fillText(score, 50, 55);
     ctx.restore();
@@ -10867,7 +11334,7 @@
     const { width, height, tiles } = layout;
 
     ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
-    for (let y = 27; y < height; y += 54) {
+    for (let y = 27; settings.cardPattern === 'own' && y < height; y += 54) {
       for (let x = 27; x < width; x += 54) {
         ctx.beginPath();
         ctx.arc(x, y, 5, 0, Math.PI * 2);
@@ -10954,8 +11421,22 @@
     };
     if (ranked.length) eachTile(ctx, settings, tiles.slice(0, 1), [ranked[0].member.id], (t) => card.photo(ranked[0].member, t));
     const k = hero / 830;
-    poly([[0, 0], [560, 0], [330 - 20 * k, hero], [0, hero]], pal.bg);
-    poly([[0, hero], [width, hero - slant], [width, height], [0, height]], pal.bg);
+    // The panels are cut out of the background, so a fade or a pattern runs through them
+    const plate = (points) => {
+      if (!settings.cardBack2 && settings.cardPattern === 'own') {
+        poly(points, pal.bg);
+        return;
+      }
+      ctx.save();
+      ctx.beginPath();
+      points.forEach(([x, y]) => ctx.lineTo(x, y));
+      ctx.closePath();
+      ctx.clip();
+      drawBack(ctx, width, height, pal, settings, card.first);
+      ctx.restore();
+    };
+    plate([[0, 0], [560, 0], [330 - 20 * k, hero], [0, hero]]);
+    plate([[0, hero], [width, hero - slant], [width, height], [0, height]]);
     poly([[0, hero - 14], [width, hero - slant - 14], [width, hero - slant + 4], [0, hero + 4]], pal.accent);
 
     ctx.fillStyle = pal.ink;
@@ -10969,6 +11450,7 @@
     ctx.part('title', ['title'], () => fitText(ctx, card.title, 48, y, 400, 112 * clamp(k, 0.8, 1), strong, 46));
 
     const top = ranked[0];
+    if (top) card.mark(top.member, tiles[0]);
     if (top) {
       const base = hero - 92;
       const place = top.place === 1 ? '1st' : ''; // Ties show in the ranking below
@@ -11061,7 +11543,9 @@
     ctx.font = boldFont(size * 1.25);
     const scoreW = score ? ctx.measureText(score).width + pad * 0.8 : 0;
     ctx.font = plainFont(size);
-    const nameW = Math.max(0, Math.min(ctx.measureText(member.name).width, t.w - scoreW - pad * 2));
+    const name = card.settings.showNames ? member.name : '';
+    if (!name && !score) return;
+    const nameW = Math.max(0, Math.min(ctx.measureText(name).width, t.w - scoreW - pad * 2));
     const h = size * 1.55;
     const box = { x: t.x, y: t.y + t.h - h, w: scoreW + nameW + pad * 2, h };
     ctx.part(`name:${member.id}`, ['name', 'score'], () => {
@@ -11074,7 +11558,7 @@
         ctx.fillText(score, t.x + pad, base);
       }
       ctx.fillStyle = pal.labelInk;
-      fitText(ctx, member.name, t.x + pad + scoreW, base, nameW + 1, size, plainFont, 11);
+      fitText(ctx, name, t.x + pad + scoreW, base, nameW + 1, size, plainFont, 11);
     }, box);
   }
 
@@ -11466,11 +11950,12 @@
   }
 
   async function renderTierListCard(session, settings, rosterName, { scale = 1, small = false } = {}) {
+    await loadCardFont(settings.cardFont);
     if (document.fonts && document.fonts.ready) {
       await document.fonts.ready;
     }
     setTierCuts(settings.tierCuts);
-    const theme = resolveCardTheme(settings);
+    const theme = gridTheme(settings);
 
     const orderedMembers = (session.order || [])
       .map((id) => {
@@ -11527,6 +12012,8 @@
     ctx.fillStyle = bgGrad;
     ctx.fillRect(0, 0, width, height);
 
+    const pictures = await loadCardPictures(session, visibleMembers.map((m) => m.id), settings, small);
+    drawPattern(ctx, settings.cardPattern, width, height, { ink: theme.text, accent: theme.accent }, (settings.cardPatternPower || 100) / 100, firstPicture(pictures));
     const accentFrame = normalizeAccentFrame(settings.cardAccentFrame);
     if (accentFrame === 'glow') {
       const glow = ctx.createRadialGradient(width * 0.5, height * 0.08, 40, width * 0.5, height * 0.5, height * 0.72);
@@ -11633,8 +12120,6 @@
       }, { x: pillX, y: pillY, w: pillW, h: pillH });
     }
 
-    const pictures = await loadCardPictures(session, visibleMembers.map((m) => m.id), settings, small);
-
     // Draw tier rows
     let curY = margin + headerH;
     for (let ti = 0; ti < tierOrder.length; ti++) {
@@ -11678,7 +12163,8 @@
           const ty = curY + rowPad + line * (tileH + gap);
 
           ctx.save();
-          roundRectPath(ctx, tx, ty, tileW, tileH, 12);
+          const tile = { x: tx, y: ty, w: tileW, h: tileH };
+          cutPath(ctx, settings.cardCut, tile, 12);
           ctx.clip();
           if (!drawPictures(ctx, pictures.get(m.id), { x: tx, y: ty, w: tileW, h: tileH }, settings, m.id)) {
             ctx.fillStyle = theme.empty;
@@ -11697,7 +12183,7 @@
           ctx.fillStyle = g;
           ctx.fillRect(tx, ty + tileH - 70, tileW, 70);
 
-          if (settings.showScores && typeof m.score === 'number' && Number.isFinite(m.score)) {
+          if (settings.showScores && settings.cardScoreStyle === 'own' && typeof m.score === 'number' && Number.isFinite(m.score)) {
             ctx.part(`score:${m.id}`, ['score'], () => {
               roundRectPath(ctx, tx + tileW - 58, ty + 8, 50, 30, 8);
               ctx.fillStyle = key === 'S' ? 'rgba(245, 158, 11, 0.94)' : 'rgba(15, 23, 42, 0.85)';
@@ -11716,10 +12202,12 @@
           ctx.part(`name:${m.id}`, ['name'], () => ctx.fillText(truncateText(ctx, m.name || '', tileW - 18), tx + 9, ty + tileH - 9));
           ctx.restore();
 
-          roundRectPath(ctx, tx + 1, ty + 1, tileW - 2, tileH - 2, 12);
-          ctx.lineWidth = 2;
-          ctx.strokeStyle = key === 'unrated' ? theme.line : tc.bg;
+          if (settings.cardCut === 'none') roundRectPath(ctx, tx + 1, ty + 1, tileW - 2, tileH - 2, 12);
+          else cutPath(ctx, settings.cardCut, tile);
+          ctx.lineWidth = settings.cardLine || 2;
+          ctx.strokeStyle = settings.cardLineColor || (key === 'unrated' ? theme.line : tc.bg);
           ctx.stroke();
+          if (settings.showScores && key !== 'unrated') drawScoreOn(ctx, m.id, formatRatingDisplay(m.score, settings.ratingMode), settings, tile, theme.accent);
         }
       }
 
@@ -11771,9 +12259,947 @@
       ctx.restore();
     }
 
-    await drawExtras(ctx, session, settings, width, height, theme.text, small);
+    await drawExtras(ctx, session, settings, width, height, theme.text, small, theme.accent);
     return canvas;
   }
+
+  // =========================================================================
+  // App only: draws the card styles of looks.js (lettering, backgrounds, photo shapes, frames, scores)
+  // and the looks that came with them.
+  // =========================================================================
+
+  // --- Lettering ---
+  const cardFontFiles = new Map(); // font id to a promise
+
+  // Resolves when a lettering can be drawn. If its file can't load, the system font stands in.
+  function loadCardFont(id) {
+    const font = CARD_FONTS[id];
+    if (!font || !font.file) return font ? loadLookFonts(window) : Promise.resolve();
+    if (!cardFontFiles.has(id)) {
+      cardFontFiles.set(id, new FontFace(font.family, `url(fonts/${font.file}.woff2)`, { weight: String(font.weight || 400) }).load()
+        .then((face) => { document.fonts.add(face); })
+        .catch(() => { cardFontFiles.delete(id); }));
+    }
+    return cardFontFiles.get(id);
+  }
+
+  function cardFontAt(id, px) {
+    const f = CARD_FONTS[id] || CARD_FONTS.plain;
+    return `${f.style ? `${f.style} ` : ''}${f.weight || 400} ${(px * f.k).toFixed(2)}px ${f.family === 'system-ui' ? '' : `"${f.family}", `}${FONT_STACK}`;
+  }
+
+  const fontSetter = Object.getOwnPropertyDescriptor(CanvasRenderingContext2D.prototype, 'font');
+
+  // Every look asks for its own fonts. This hands it the chosen lettering instead wherever it asks
+  // for a display font or bold text, so no look has to know about it. Returns a way to stop.
+  function wireLettering(ctx, settings) {
+    const id = settings.cardFont === 'own' ? '' : settings.cardFont;
+    const size = (settings.cardTextSize || 100) / 100;
+    if (!id && size === 1 && !settings.cardCaps) return () => {};
+    Object.defineProperty(ctx, 'font', {
+      configurable: true,
+      get: () => fontSetter.get.call(ctx),
+      set(value) {
+        const px = Number((/([\d.]+)px/.exec(value) || [])[1]) * size;
+        const strong = /KFR|\b[6789]00\b/.test(value);
+        fontSetter.set.call(ctx, id && strong ? cardFontAt(id, px) : value.replace(/[\d.]+px/, `${px}px`));
+      },
+    });
+    if (settings.cardCaps) {
+      const paint = ctx.fillText;
+      const measure = ctx.measureText;
+      ctx.fillText = (text, ...at) => paint.call(ctx, String(text).toUpperCase(), ...at);
+      ctx.measureText = (text) => measure.call(ctx, String(text).toUpperCase());
+      return () => { delete ctx.font; ctx.fillText = paint; ctx.measureText = measure; };
+    }
+    return () => { delete ctx.font; };
+  }
+
+  // --- Shapes ---
+  function starPath(ctx, x, y, r, points, inner) {
+    ctx.beginPath();
+    for (let i = 0; i < points * 2; i++) {
+      const a = (i * Math.PI) / points - Math.PI / 2;
+      const d = i % 2 ? r * inner : r;
+      ctx.lineTo(x + Math.cos(a) * d, y + Math.sin(a) * d);
+    }
+    ctx.closePath();
+  }
+
+  function heartPath(ctx, x, y, w, h) {
+    const p = (px, py) => [x + (px / 100) * w, y + (py / 100) * h];
+    ctx.beginPath();
+    ctx.moveTo(...p(50, 100));
+    ctx.bezierCurveTo(...p(14, 72), ...p(0, 52), ...p(0, 30));
+    ctx.bezierCurveTo(...p(0, 11), ...p(13, 0), ...p(27, 0));
+    ctx.bezierCurveTo(...p(38, 0), ...p(46, 6), ...p(50, 15));
+    ctx.bezierCurveTo(...p(54, 6), ...p(62, 0), ...p(73, 0));
+    ctx.bezierCurveTo(...p(87, 0), ...p(100, 11), ...p(100, 30));
+    ctx.bezierCurveTo(...p(100, 52), ...p(86, 72), ...p(50, 100));
+    ctx.closePath();
+  }
+
+  // The outline a picture is cut to
+  function cutPath(ctx, cut, { x, y, w, h }, round = 0) {
+    const lines = (...points) => {
+      ctx.beginPath();
+      points.forEach(([px, py]) => ctx.lineTo(px, py));
+      ctx.closePath();
+    };
+    const small = Math.min(w, h);
+    if (cut === 'arch') {
+      const r = Math.min(w / 2, h * 0.6);
+      ctx.beginPath();
+      ctx.moveTo(x, y + h);
+      ctx.lineTo(x, y + r);
+      ctx.ellipse(x + w / 2, y + r, w / 2, r, 0, Math.PI, Math.PI * 2);
+      ctx.lineTo(x + w, y + h);
+      ctx.closePath();
+    } else if (cut === 'oval') {
+      ctx.beginPath();
+      ctx.ellipse(x + w / 2, y + h / 2, w / 2, h / 2, 0, 0, Math.PI * 2);
+      ctx.closePath();
+    } else if (cut === 'slant') {
+      const s = w * 0.12;
+      lines([x + s, y], [x + w, y], [x + w - s, y + h], [x, y + h]);
+    } else if (cut === 'notch') {
+      const s = small * 0.13;
+      lines([x + s, y], [x + w - s, y], [x + w, y + s], [x + w, y + h - s], [x + w - s, y + h], [x + s, y + h], [x, y + h - s], [x, y + s]);
+    } else if (cut === 'hexagon') {
+      const s = Math.min(h * 0.24, w * 0.4);
+      lines([x + w / 2, y], [x + w, y + s], [x + w, y + h - s], [x + w / 2, y + h], [x, y + h - s], [x, y + s]);
+    } else if (cut === 'heart') {
+      const hh = Math.min(h, w * 1.25);
+      heartPath(ctx, x, y + (h - hh) / 2, w, hh);
+    } else if (cut === 'stamp') {
+      // Half circles bitten out of every side
+      const nx = Math.max(4, Math.round(w / (small * 0.09)));
+      const ny = Math.max(4, Math.round(h / (small * 0.09)));
+      const bite = (from, to, n) => {
+        const [dx, dy] = [(to[0] - from[0]) / n, (to[1] - from[1]) / n];
+        const step = Math.hypot(dx, dy);
+        const a = Math.atan2(dy, dx);
+        for (let i = 0; i < n; i++) {
+          ctx.arc(from[0] + dx * (i + 0.5), from[1] + dy * (i + 0.5), step * 0.3, a + Math.PI, a, true);
+          ctx.lineTo(from[0] + dx * (i + 1), from[1] + dy * (i + 1));
+        }
+      };
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      bite([x, y], [x + w, y], nx);
+      bite([x + w, y], [x + w, y + h], ny);
+      bite([x + w, y + h], [x, y + h], nx);
+      bite([x, y + h], [x, y], ny);
+      ctx.closePath();
+    } else if (round) roundRectPath(ctx, x, y, w, h, Math.min(round, small / 2));
+    else {
+      ctx.beginPath();
+      ctx.rect(x, y, w, h);
+    }
+  }
+
+  const hasPhotoStyle = (s) => (s.cardCut && s.cardCut !== 'none') || s.cardLine > 0 || s.cardShadow > 0;
+
+  // Draws what is in a picture's box with the chosen outline, shadow and line around it
+  function drawCut(ctx, settings, box, line, draw) {
+    if (!hasPhotoStyle(settings) || !(box.w > 0 && box.h > 0)) return draw();
+    const path = () => cutPath(ctx, settings.cardCut, box, settings.cardRound);
+    if (settings.cardShadow) {
+      const at = ctx.getTransform();
+      const k = Math.hypot(at.a, at.b); // Shadows don't follow the scale by themselves
+      ctx.save();
+      ctx.shadowColor = `rgba(0, 0, 0, ${0.2 + settings.cardShadow / 150})`;
+      ctx.shadowBlur = settings.cardShadow * k;
+      ctx.shadowOffsetY = settings.cardShadow * 0.35 * k;
+      ctx.fillStyle = '#000000';
+      path();
+      ctx.fill();
+      ctx.restore();
+    }
+    ctx.save();
+    path();
+    ctx.clip();
+    const out = draw();
+    ctx.restore();
+    if (settings.cardLine) {
+      ctx.save();
+      path();
+      ctx.lineJoin = 'round';
+      ctx.lineWidth = settings.cardLine;
+      ctx.strokeStyle = settings.cardLineColor || line;
+      ctx.stroke();
+      ctx.restore();
+    }
+    return out;
+  }
+
+  // --- Backgrounds ---
+  function mixHex(a, b, share) {
+    const part = (hex, i) => parseInt(hex.slice(i, i + 2), 16);
+    return `#${[1, 3, 5].map((i) => Math.round(part(a, i) + (part(b, i) - part(a, i)) * share).toString(16).padStart(2, '0')).join('')}`;
+  }
+
+  // The same numbers every time, so a card looks the same whenever it is drawn
+  function steadyRandom(seed) {
+    let a = seed;
+    return () => {
+      a = (a + 0x6d2b79f5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function drawPattern(ctx, kind, w, h, pal, power = 1, photo = null) {
+    const { ink, accent } = pal;
+    const soft = (share) => { ctx.globalAlpha = Math.min(1, share * power); };
+    const every = (step, run) => {
+      for (let y = step / 2, row = 0; y < h + step; y += step, row++) for (let x = step / 2; x < w + step; x += step) run(x + (row % 2 ? step / 2 : 0), y, row);
+    };
+    const random = steadyRandom(7);
+    ctx.save();
+    ctx.fillStyle = ink;
+    ctx.strokeStyle = ink;
+    if (kind === 'photo' && photo) {
+      const tiny = document.createElement('canvas');
+      tiny.width = 27;
+      tiny.height = Math.max(8, Math.round((27 * h) / w));
+      const t = tiny.getContext('2d');
+      const sr = sourceRect(photo.width, photo.height, w / h, null);
+      t.filter = 'saturate(1.3)';
+      t.drawImage(photo, sr.sx, sr.sy, sr.sw, sr.sh, 0, 0, tiny.width, tiny.height);
+      soft(0.55);
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(tiny, 0, 0, w, h);
+    } else if (kind === 'dots') {
+      soft(0.13);
+      every(44, (x, y) => { ctx.beginPath(); ctx.arc(x, y, 6, 0, Math.PI * 2); ctx.fill(); });
+    } else if (kind === 'halftone') {
+      soft(0.24);
+      ctx.fillStyle = accent;
+      every(26, (x, y) => {
+        const r = 12 * Math.max(0, (x / w + y / h) / 2 - 0.28) * 1.4;
+        if (r < 0.6) return;
+        ctx.beginPath();
+        ctx.arc(x, y, r, 0, Math.PI * 2);
+        ctx.fill();
+      });
+    } else if (kind === 'grid') {
+      soft(0.13);
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      for (let x = 0; x <= w; x += 45) { ctx.moveTo(x, 0); ctx.lineTo(x, h); }
+      for (let y = 0; y <= h; y += 45) { ctx.moveTo(0, y); ctx.lineTo(w, y); }
+      ctx.stroke();
+    } else if (kind === 'stripes') {
+      soft(0.1);
+      ctx.lineWidth = 26;
+      ctx.beginPath();
+      for (let x = -h; x < w + h; x += 74) { ctx.moveTo(x, h + 20); ctx.lineTo(x + h + 20, -20); }
+      ctx.stroke();
+    } else if (kind === 'checks') {
+      soft(0.1);
+      for (let y = 0; y < h; y += 60) for (let x = (y / 60) % 2 ? 60 : 0; x < w; x += 120) ctx.fillRect(x, y, 60, 60);
+    } else if (kind === 'rays') {
+      soft(0.12);
+      const far = Math.hypot(w, h);
+      for (let i = 0; i < 18; i++) {
+        const a = (i * Math.PI) / 9;
+        ctx.beginPath();
+        ctx.moveTo(w / 2, h * 0.42);
+        ctx.lineTo(w / 2 + Math.cos(a) * far, h * 0.42 + Math.sin(a) * far);
+        ctx.lineTo(w / 2 + Math.cos(a + Math.PI / 18) * far, h * 0.42 + Math.sin(a + Math.PI / 18) * far);
+        ctx.fill();
+      }
+    } else if (kind === 'waves') {
+      soft(0.13);
+      ctx.lineWidth = 7;
+      for (let y = -20; y < h + 60; y += 54) {
+        ctx.beginPath();
+        for (let x = -20; x <= w + 20; x += 12) ctx.lineTo(x, y + Math.sin(x / 52) * 15);
+        ctx.stroke();
+      }
+    } else if (kind === 'stars' || kind === 'hearts') {
+      soft(0.32);
+      ctx.fillStyle = accent;
+      every(108, (x, y, row) => {
+        const z = row % 2 ? 15 : 24;
+        if (kind === 'stars') starPath(ctx, x, y, z, 5, 0.46);
+        else heartPath(ctx, x - z, y - z * 0.9, z * 2, z * 1.8);
+        ctx.fill();
+      });
+    } else if (kind === 'sparkle') {
+      for (let i = 0; i < 90; i++) {
+        soft(0.2 + random() * 0.5);
+        ctx.fillStyle = random() < 0.4 ? accent : '#ffffff';
+        starPath(ctx, random() * w, random() * h, 5 + random() ** 3 * 34, 4, 0.16);
+        ctx.fill();
+      }
+    } else if (kind === 'confetti') {
+      const colors = [accent, ink, '#ffcf3f', '#4cc9f0', '#ff6fb5'];
+      for (let i = 0; i < 150; i++) {
+        soft(0.5);
+        ctx.save();
+        ctx.translate(random() * w, random() * h);
+        ctx.rotate(random() * 6);
+        ctx.fillStyle = colors[Math.floor(random() * colors.length)];
+        ctx.fillRect(-9, -4, 18, 8);
+        ctx.restore();
+      }
+    }
+    ctx.restore();
+  }
+
+  // The empty card: color, or a fade between two, and the pattern on it
+  function drawBack(ctx, w, h, pal, settings, photo) {
+    if (settings.cardBack2) {
+      const fade = ctx.createLinearGradient(0, 0, w * 0.35, h);
+      fade.addColorStop(0, pal.bg);
+      fade.addColorStop(1, settings.cardBack2);
+      ctx.fillStyle = fade;
+    } else ctx.fillStyle = pal.bg;
+    ctx.fillRect(0, 0, w, h);
+    drawPattern(ctx, settings.cardPattern, w, h, pal, (settings.cardPatternPower || 100) / 100, photo);
+  }
+
+  // Colors chosen by hand win over the look's own, and the rest follows them
+  function ownColors(pal, settings) {
+    const { cardBack, cardInk, cardMark } = settings;
+    if (cardBack) {
+      const isLight = hexLuminance(cardBack) > 0.4;
+      Object.assign(pal, { bg: cardBack, label: cardBack, empty: mixHex(cardBack, isLight ? '#000000' : '#ffffff', 0.12), deep: mixHex(cardBack, '#000000', 0.45) });
+    }
+    if (cardInk) pal.ink = pal.sub = pal.labelInk = cardInk;
+    if (cardMark) pal.accent = cardMark;
+    if (pal.score && (cardBack || cardMark)) {
+      const readable = [cardMark, pal.score, pal.ink].filter(Boolean).find((c) => contrastRatio(c, pal.bg) >= 2.6);
+      pal.score = readable || pal.ink;
+    }
+    return pal;
+  }
+
+  // The classic grid and the tier list keep their colors in another form
+  function gridTheme(settings) {
+    const { cardBack, cardBack2, cardInk, cardMark } = settings;
+    if (!cardBack && !cardInk && !cardMark) return resolveCardTheme(settings);
+    const from = cardBack || cardMark ? { cardTheme: 'custom', customThemeBg: cardBack || resolveCardTheme(settings).bg[0], customThemeAccent: cardMark || resolveCardTheme(settings).accent } : settings;
+    const theme = { ...resolveCardTheme(from) };
+    if (cardBack2) theme.bg = [cardBack, mixHex(cardBack, cardBack2, 0.5), cardBack2];
+    if (cardInk) theme.text = theme.sub = theme.mvp = cardInk;
+    return theme;
+  }
+
+  // --- On top of the card ---
+  let grainTile = null;
+
+  function drawFinish(ctx, kind, w, h) {
+    ctx.save();
+    if (kind === 'grain') {
+      if (!grainTile) {
+        grainTile = document.createElement('canvas');
+        grainTile.width = grainTile.height = 256;
+        const g = grainTile.getContext('2d');
+        const data = g.createImageData(256, 256);
+        const random = steadyRandom(3);
+        for (let i = 0; i < data.data.length; i += 4) {
+          data.data[i] = data.data[i + 1] = data.data[i + 2] = random() * 255;
+          data.data[i + 3] = 255;
+        }
+        g.putImageData(data, 0, 0);
+      }
+      ctx.globalCompositeOperation = 'overlay';
+      ctx.globalAlpha = 0.24;
+      ctx.fillStyle = ctx.createPattern(grainTile, 'repeat');
+      ctx.fillRect(0, 0, w, h);
+    } else if (kind === 'lines') {
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.2)';
+      for (let y = 0; y < h; y += 6) ctx.fillRect(0, y, w, 2.5);
+    } else if (kind === 'leak') {
+      ctx.globalCompositeOperation = 'screen';
+      for (const [x, y, r, color] of [[0, h * 0.25, w * 0.75, '255, 120, 40'], [w, h * 0.8, w * 0.6, '255, 60, 110']]) {
+        const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+        g.addColorStop(0, `rgba(${color}, 0.62)`);
+        g.addColorStop(1, `rgba(${color}, 0)`);
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, w, h);
+      }
+    } else if (kind === 'vignette') {
+      const g = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.38, w / 2, h / 2, Math.hypot(w, h) * 0.56);
+      g.addColorStop(0, 'rgba(0, 0, 0, 0)');
+      g.addColorStop(1, 'rgba(0, 0, 0, 0.62)');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, w, h);
+    } else if (kind === 'gloss') {
+      const g = ctx.createLinearGradient(0, h * 0.1, w, h * 0.9);
+      [[0, 0], [0.3, 0], [0.38, 0.3], [0.46, 0.05], [0.52, 0.2], [0.6, 0], [1, 0]].forEach(([at, a]) => g.addColorStop(at, `rgba(255, 255, 255, ${a})`));
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, w, h);
+    }
+    ctx.restore();
+  }
+
+  function drawFrame(ctx, kind, w, h, color) {
+    if (!kind || kind === 'none') return;
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    const box = (inset, line) => {
+      ctx.lineWidth = line;
+      ctx.strokeRect(inset, inset, w - inset * 2, h - inset * 2);
+    };
+    if (kind === 'line') box(10, 4);
+    else if (kind === 'double') {
+      box(7, 5);
+      box(17, 2);
+    } else if (kind === 'thick') box(11, 22);
+    else if (kind === 'dashed') {
+      ctx.setLineDash([20, 13]);
+      ctx.lineCap = 'round';
+      box(11, 5);
+    } else if (kind === 'corners') {
+      ctx.lineWidth = 9;
+      const s = Math.min(w, h) * 0.1;
+      for (const [x, y, dx, dy] of [[11, 11, 1, 1], [w - 11, 11, -1, 1], [w - 11, h - 11, -1, -1], [11, h - 11, 1, -1]]) {
+        ctx.beginPath();
+        ctx.moveTo(x + dx * s, y);
+        ctx.lineTo(x, y);
+        ctx.lineTo(x, y + dy * s);
+        ctx.stroke();
+      }
+    } else if (kind === 'film') {
+      ctx.fillStyle = '#0b0b0b';
+      ctx.fillRect(0, 0, 38, h);
+      ctx.fillRect(w - 38, 0, 38, h);
+      ctx.fillStyle = '#f2efe8';
+      for (let y = 12; y < h; y += 40) {
+        for (const x of [10, w - 28]) {
+          roundRectPath(ctx, x, y, 18, 22, 4);
+          ctx.fill();
+        }
+      }
+    } else if (kind === 'neon') {
+      const k = ctx.getTransform().a;
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 26 * k;
+      roundRectPath(ctx, 15, 15, w - 30, h - 30, 24);
+      ctx.lineWidth = 7;
+      ctx.stroke();
+      ctx.stroke();
+      ctx.shadowBlur = 0;
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // --- Scores ---
+  // A score of size `z` around the middle x, y
+  function drawScoreMark(ctx, style, score, x, y, z, color) {
+    const on = hexLuminance(normalizeHexColor(color, '#ffffff')) > 0.36 ? '#141414' : '#ffffff';
+    let ink = on;
+    let size = z * (score.length > 3 ? 0.33 : 0.41);
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = color;
+    ctx.lineJoin = 'round';
+    const outlined = (width = z * 0.07) => {
+      ctx.lineWidth = width;
+      ctx.strokeStyle = '#ffffff';
+      ctx.stroke();
+      ctx.fill();
+    };
+    if (style === 'plain') {
+      ctx.font = boldFont(z * 0.8);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.lineWidth = z * 0.14;
+      ctx.strokeStyle = on === '#ffffff' ? '#ffffff' : '#141414';
+      ctx.strokeText(score, 0, 0);
+      ctx.fillText(score, 0, 0);
+      ctx.restore();
+      return;
+    }
+    if (style === 'circle') {
+      ctx.beginPath();
+      ctx.arc(0, 0, z * 0.45, 0, Math.PI * 2);
+      outlined();
+    } else if (style === 'pill') {
+      roundRectPath(ctx, -z * 0.5, -z * 0.27, z, z * 0.54, z * 0.27);
+      ctx.fill();
+    } else if (style === 'star') {
+      starPath(ctx, 0, z * 0.03, z * 0.56, 5, 0.6);
+      outlined();
+      size *= 0.8;
+    } else if (style === 'heart') {
+      ctx.rotate(0.14);
+      heartPath(ctx, -z * 0.5, -z * 0.44, z, z * 0.92);
+      outlined();
+      size *= 0.95;
+    } else if (style === 'burst') {
+      ctx.rotate(-0.14);
+      starPath(ctx, 0, 0, z * 0.54, 14, 0.84);
+      ctx.fill();
+    } else if (style === 'tag') {
+      ctx.beginPath();
+      for (const [px, py] of [[-0.5, -0.27], [0.34, -0.27], [0.54, 0], [0.34, 0.27], [-0.5, 0.27]]) ctx.lineTo(px * z, py * z);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = on;
+      ctx.beginPath();
+      ctx.arc(z * 0.38, 0, z * 0.04, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.translate(-z * 0.08, 0);
+      size *= 0.95;
+    } else if (style === 'stamp') {
+      ctx.rotate(-0.22);
+      ctx.globalAlpha = 0.92;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+      ctx.beginPath();
+      ctx.arc(0, 0, z * 0.48, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = z * 0.05;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0, 0, z * 0.39, 0, Math.PI * 2);
+      ctx.lineWidth = z * 0.02;
+      ctx.stroke();
+      ink = color;
+    }
+    ctx.fillStyle = ink;
+    ctx.font = boldFont(size);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(score, 0, size * 0.05);
+    ctx.restore();
+  }
+
+  // The chosen score mark in a corner of a member's box
+  function drawScoreOn(ctx, id, score, settings, t, color) {
+    const { cardScoreStyle: style, cardScoreSpot: spot } = settings;
+    if (style === 'own' || !score) return;
+    const z = clamp(Math.min(t.w, t.h) * 0.3, 44, 150);
+    const x = spot[1] === 'r' ? t.x + t.w - z * 0.6 : t.x + z * 0.6;
+    const y = spot[0] === 't' ? t.y + z * 0.6 : t.y + t.h - z * 0.6;
+    ctx.part(`score:${id}`, ['score'], () => drawScoreMark(ctx, style, score, x, y, z, color), { x: x - z / 2, y: y - z / 2, w: z, h: z });
+  }
+
+  // =========================================================================
+  // The looks of looks.js
+  // =========================================================================
+  const softFont = (weight) => (px) => `${weight} ${px}px ${FONT_STACK}`;
+
+  // A title with a line of details, and the average and credit on the right
+  function drawHeading(card, { x, y, w, size, font, small = 22, gap = 1.5, align = 'left' }) {
+    const { ctx, pal } = card;
+    const low = [card.average, card.mvp, card.credit].filter(Boolean).join('   ');
+    ctx.textBaseline = 'alphabetic';
+    ctx.textAlign = align;
+    const at = align === 'center' ? x + w / 2 : x;
+    ctx.fillStyle = pal.ink;
+    // The details stay clear of letters that reach below the line
+    const under = Math.max(small * gap, fitSize(ctx, card.title, w, size, font, 24) * 0.27 + small);
+    ctx.part('title', ['title'], () => fitText(ctx, card.title, at, y, w, size, font, 24));
+    ctx.fillStyle = pal.sub;
+    ctx.font = softFont(500)(small);
+    const details = [card.title === card.group ? '' : card.group, card.show, card.date, card.era].filter(Boolean).join(', ');
+    ctx.part('details', ['group', 'show', 'date', 'era'], () => ctx.fillText(truncateText(ctx, details, align === 'center' ? w : w * 0.52), at, y + under));
+    if (!low) return;
+    ctx.textAlign = align === 'center' ? 'center' : 'right';
+    ctx.part('credit', ['average', 'mvp', 'caption', 'handle'], () => ctx.fillText(truncateText(ctx, low, align === 'center' ? w : w * 0.46), align === 'center' ? at : x + w, y + under + (align === 'center' ? small * 1.35 : 0)));
+    ctx.textAlign = 'left';
+  }
+
+  function drawNote(card, member, x, y, w, size, color) {
+    const note = card.noteOf(member);
+    if (!note || w < 60) return;
+    const { ctx } = card;
+    ctx.fillStyle = color;
+    ctx.font = softFont(500)(size);
+    ctx.part(`note:${member.id}`, ['note'], () => ctx.fillText(truncateText(ctx, note, w), x, y));
+  }
+
+  function drawCover(card) {
+    const { ctx, layout, ranked, pal, settings } = card;
+    const { width, height, strip } = layout;
+    const abril = (px) => `400 ${px}px "KFR Bodoni", ${FONT_STACK}`;
+    if (!ranked.length) return;
+    card.tiles(({ member }, i, t) => {
+      if (i) return;
+      card.photo(member, t);
+      const tint = settings.cardBack || '#000000';
+      // Dark letters need much more of the light color behind them than the other way round
+      const strong = hexLuminance(normalizeHexColor(pal.ink, '#ffffff')) < 0.3;
+      const fade = (y0, y1, stops) => {
+        const g = ctx.createLinearGradient(0, y0, 0, y1);
+        stops.forEach(([at, alpha]) => g.addColorStop(at, `${tint}${alpha}`));
+        ctx.fillStyle = g;
+        ctx.fillRect(t.x, y0, t.w, y1 - y0);
+      };
+      fade(t.y, t.y + (strong ? 420 : 330), strong ? [[0, 'f0'], [0.6, 'd0'], [1, '00']] : [[0, 'b0'], [1, '00']]);
+      if (strong) fade(strip - 330, t.y + t.h, [[0, '00'], [0.3, 'd0'], [1, 'f4']]);
+      else fade(t.y + t.h * 0.5, t.y + t.h, [[0, '00'], [1, 'e6']]);
+    });
+    ctx.fillStyle = pal.ink;
+    ctx.textAlign = 'center';
+    const titleSize = fitSize(ctx, card.title, width - 60, 210, abril, 60);
+    ctx.part('title', ['title'], () => fitText(ctx, card.title, width / 2, 34 + titleSize * 0.72, width - 60, 210, abril, 60));
+    const under = 34 + titleSize * 1.02 + 24;
+    ctx.font = softFont(700)(23);
+    const line = [card.title === card.group ? '' : card.group, card.show, card.date, card.era].filter(Boolean).join('   ');
+    ctx.part('details', ['group', 'show', 'date', 'era'], () => ctx.fillText(truncateText(ctx, line, width - 60), width / 2, under));
+    ctx.textAlign = 'left';
+
+    const { member } = ranked[0];
+    const score = card.anyScore(member); // Always here, where a score mark would cover the title
+    const base = strip - 34;
+    let used = 0;
+    if (score) {
+      ctx.fillStyle = pal.accent;
+      ctx.font = abril(170);
+      used = ctx.measureText(score).width + 34;
+      ctx.part(`score:${member.id}`, ['score'], () => ctx.fillText(score, 30, base));
+    }
+    ctx.fillStyle = pal.ink;
+    const note = card.noteOf(member);
+    ctx.part(`name:${member.id}`, ['name'], () => fitText(ctx, member.name, 32 + used, base - (note ? 34 : 0), width - 64 - used, 96, abril, 34));
+    drawNote(card, member, 34 + used, base, width - 70 - used, 25, pal.ink);
+
+    card.tiles(({ member: m }, i, t) => {
+      card.photo(m, t);
+      ctx.save();
+      if (!hasPhotoStyle(settings)) {
+        ctx.strokeStyle = pal.ink;
+        ctx.lineWidth = 3;
+        ctx.strokeRect(t.x, t.y, t.w, t.h);
+      }
+      const size = clamp(t.w * 0.15, 17, 32);
+      const s = card.scoreOf(m);
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.75)';
+      ctx.shadowBlur = 14 * ctx.getTransform().a;
+      ctx.fillStyle = '#ffffff';
+      ctx.part(`name:${m.id}`, ['name'], () => fitText(ctx, m.name, t.x + 10, t.y + t.h - 12, t.w - 20 - (s ? size * 2.1 : 0), size, softFont(800), 11));
+      if (s) {
+        ctx.textAlign = 'right';
+        ctx.font = abril(size * 1.35);
+        ctx.part(`score:${m.id}`, ['score'], () => ctx.fillText(s, t.x + t.w - 10, t.y + t.h - 12));
+      }
+      ctx.restore();
+    }, 1);
+    ctx.fillStyle = pal.ink;
+    ctx.font = softFont(600)(21);
+    ctx.part('average', ['average', 'mvp'], () => ctx.fillText([card.average, card.mvp].filter(Boolean).join('   '), 32, height - 28));
+    ctx.textAlign = 'right';
+    ctx.part('credit', ['caption', 'handle'], () => ctx.fillText(truncateText(ctx, card.credit, width * 0.5), width - 32, height - 28));
+    ctx.textAlign = 'left';
+  }
+
+  function drawClean(card) {
+    const { ctx, layout, pal } = card;
+    drawHeading(card, { x: 56, y: 118, w: layout.width - 112, size: 88, small: 23, font: (px) => `400 ${px}px "KFR Bodoni", ${FONT_STACK}` });
+    card.tiles(({ member }, i, t) => {
+      card.photo(member, t);
+      const base = t.y + t.h + 34;
+      const size = clamp(t.w * 0.11, 18, 32);
+      const score = card.scoreOf(member);
+      let used = 0;
+      if (score) {
+        ctx.fillStyle = pal.accent;
+        ctx.font = softFont(700)(size);
+        used = ctx.measureText(score).width + 12;
+        ctx.textAlign = 'right';
+        ctx.part(`score:${member.id}`, ['score'], () => ctx.fillText(score, t.x + t.w, base));
+        ctx.textAlign = 'left';
+      }
+      ctx.fillStyle = pal.ink;
+      ctx.part(`name:${member.id}`, ['name'], () => fitText(ctx, member.name, t.x, base, t.w - used, size, softFont(700), 12));
+      drawNote(card, member, t.x, base + 23, t.w, 16, pal.sub);
+    });
+  }
+
+  function drawScrapbook(card) {
+    const { ctx, layout, pal } = card;
+    const pen = (px) => `400 ${px}px "KFR Pen", ${FONT_STACK}`;
+    drawHeading(card, { x: 48, y: 104, w: layout.width - 96, size: 104, small: 25, gap: 1.6, font: pen });
+    const angles = [-2.2, 1.6, -1.2, 2.4, -1.7, 1.1];
+    const tapes = [pal.accent, '#8fc7b5', '#f2c14e', '#a7b8e8'];
+    card.tiles(({ member }, i, t) => {
+      const low = clamp(t.h * 0.15, 40, 74);
+      const edge = clamp(t.w * 0.035, 8, 16);
+      ctx.save();
+      ctx.translate(t.x + t.w / 2, t.y + t.h / 2);
+      ctx.rotate((angles[i % angles.length] * Math.min(1, 480 / t.w) * Math.PI) / 180);
+      ctx.translate(-t.w / 2, -t.h / 2);
+      ctx.save();
+      const k = Math.hypot(ctx.getTransform().a, ctx.getTransform().b);
+      ctx.shadowColor = 'rgba(60, 35, 10, 0.38)';
+      ctx.shadowBlur = 22 * k;
+      ctx.shadowOffsetY = 8 * k;
+      ctx.fillStyle = '#fffdf8';
+      ctx.fillRect(0, 0, t.w, t.h);
+      ctx.restore();
+      card.photo(member, { x: edge, y: edge, w: t.w - edge * 2, h: t.h - edge - low });
+      const score = card.scoreOf(member);
+      const size = low * 0.82;
+      const base = t.h - low * 0.27;
+      let used = 0;
+      ctx.fillStyle = pal.accent;
+      if (score) {
+        ctx.font = pen(size);
+        used = ctx.measureText(score).width + 14;
+        ctx.textAlign = 'right';
+        ctx.part(`score:${member.id}`, ['score'], () => ctx.fillText(score, t.w - edge - 4, base));
+        ctx.textAlign = 'left';
+      }
+      ctx.fillStyle = '#33261b';
+      ctx.part(`name:${member.id}`, ['name'], () => fitText(ctx, member.name, edge + 4, base, t.w - edge * 2 - 8 - used, size, pen, 15));
+      // Tape across the top
+      ctx.save();
+      ctx.translate(t.w * (i % 2 ? 0.7 : 0.3), 2);
+      ctx.rotate(i % 2 ? 0.12 : -0.14);
+      ctx.globalAlpha = 0.72;
+      ctx.fillStyle = tapes[i % tapes.length];
+      const tw = clamp(t.w * 0.32, 60, 150);
+      ctx.fillRect(-tw / 2, -17, tw, 34);
+      ctx.globalAlpha = 0.25;
+      ctx.fillStyle = '#ffffff';
+      for (let x = -tw / 2 + 6; x < tw / 2; x += 16) ctx.fillRect(x, -17, 6, 34);
+      ctx.restore();
+      ctx.restore();
+    });
+  }
+
+  function drawContact(card) {
+    const { ctx, layout, pal } = card;
+    const { width } = layout;
+    const mono = (px) => `700 ${px}px "KFR Barlow", ${FONT_STACK}`;
+    drawHeading(card, { x: 26, y: 58, w: width - 52, size: 62, small: 21, gap: 1.35, font: boldFont });
+    card.tiles(({ member }, i, t) => {
+      // The holes belong to the roll, so they go along with the picture
+      ctx.fillStyle = pal.ink;
+      const n = Math.max(3, Math.round(t.w / 36));
+      for (let j = 0; j < n; j++) {
+        const x = t.x + ((j + 0.5) * t.w) / n - 9;
+        for (const y of [t.y - 24, t.y + t.h + 10]) {
+          roundRectPath(ctx, x, y, 18, 13, 4);
+          ctx.fill();
+        }
+      }
+      card.photo(member, t);
+      const base = t.y + t.h + 46;
+      const size = clamp(t.w * 0.09, 17, 24);
+      const score = card.scoreOf(member);
+      ctx.fillStyle = pal.accent;
+      let used = 0;
+      if (score) {
+        ctx.font = mono(size * 1.1);
+        used = ctx.measureText(score).width + 14;
+        ctx.textAlign = 'right';
+        ctx.part(`score:${member.id}`, ['score'], () => ctx.fillText(score, t.x + t.w - 10, base));
+        ctx.textAlign = 'left';
+      }
+      ctx.part(`name:${member.id}`, ['name'], () => fitText(ctx, `${i + 1}${'\u25B8'} ${member.name}`, t.x + 10, base, t.w - 20 - used, size, mono, 11));
+    });
+  }
+
+  function drawBlocks(card) {
+    const { ctx, layout, pal, settings } = card;
+    const { width } = layout;
+    drawHeading(card, { x: 28, y: 68, w: width - 56, size: 72, small: 22, gap: 1.45, font: boldFont });
+    // The look's own blocks are a pop palette. With chosen colors they are steps between those.
+    const own = settings.cardBack || settings.cardMark || settings.lookColors === 'photo';
+    const colors = own
+      ? [pal.accent, mixHex(pal.bg, pal.accent, 0.35), mixHex(pal.bg, pal.ink, 0.82), mixHex(pal.bg, pal.accent, 0.68), mixHex(pal.bg, pal.ink, 0.16)]
+      : ['#ff4d2e', '#ffc72e', '#2f6bff', '#19b37d', '#ff7ab8', '#7a4dff'];
+    card.tiles(({ member }, i, t) => {
+      const color = colors[i % colors.length];
+      const ink = hexLuminance(color) > 0.3 ? '#15131a' : '#ffffff';
+      ctx.fillStyle = color;
+      ctx.fillRect(t.x, t.y, t.w, t.h);
+      const pad = clamp(t.w * 0.05, 10, 26);
+      const low = clamp(t.h * 0.17, 46, 104);
+      card.photo(member, { x: t.x + pad, y: t.y + pad, w: t.w - pad * 2, h: t.h - pad - low });
+      const score = card.scoreOf(member);
+      const size = low * 0.78;
+      const base = t.y + t.h - low * 0.24;
+      ctx.fillStyle = ink;
+      let used = 0;
+      if (score) {
+        ctx.font = boldFont(fitSize(ctx, score, t.w * 0.4, size, boldFont, 16));
+        used = ctx.measureText(score).width + 14;
+        ctx.textAlign = 'right';
+        ctx.part(`score:${member.id}`, ['score'], () => ctx.fillText(score, t.x + t.w - pad, base));
+        ctx.textAlign = 'left';
+      }
+      ctx.part(`name:${member.id}`, ['name'], () => fitText(ctx, member.name, t.x + pad, base, t.w - pad * 2 - used, size, boldFont, 14));
+    });
+  }
+
+  function drawDesktop(card) {
+    const { ctx, layout, pal } = card;
+    const { width, height, bar } = layout;
+    // Edges that catch the light, the way old windows had them
+    const raised = (x, y, w, h, fill, down = false) => {
+      ctx.fillStyle = fill;
+      ctx.fillRect(x, y, w, h);
+      ctx.lineWidth = 3;
+      for (const [color, points] of [[down ? '#7d7d7d' : '#ffffff', [[x + 1.5, y + h - 1.5], [x + 1.5, y + 1.5], [x + w - 1.5, y + 1.5]]], [down ? '#ffffff' : '#6e6e6e', [[x + w - 1.5, y + 1.5], [x + w - 1.5, y + h - 1.5], [x + 1.5, y + h - 1.5]]]]) {
+        ctx.strokeStyle = color;
+        ctx.beginPath();
+        points.forEach(([px, py]) => ctx.lineTo(px, py));
+        ctx.stroke();
+      }
+    };
+    const light = hexLuminance(pal.bg) > 0.55 ? mixHex(pal.bg, '#ffffff', 0.6) : '#d8d5cf';
+    const strong = softFont(700);
+    card.tiles(({ member }, i, t) => {
+      const head = clamp(t.w * 0.1, 32, 44);
+      raised(t.x, t.y, t.w, t.h, light);
+      const g = ctx.createLinearGradient(t.x, 0, t.x + t.w, 0);
+      g.addColorStop(0, pal.accent);
+      g.addColorStop(1, mixHex(pal.accent, '#ffffff', 0.45));
+      ctx.fillStyle = g;
+      ctx.fillRect(t.x + 6, t.y + 6, t.w - 12, head);
+      const b = head - 10;
+      for (let j = 0; j < 3; j++) {
+        const x = t.x + t.w - 11 - (3 - j) * (b + 3);
+        raised(x, t.y + 11, b, b, light);
+        ctx.strokeStyle = '#101010';
+        ctx.beginPath();
+        if (j === 0) { ctx.moveTo(x + b * 0.28, t.y + 11 + b * 0.7); ctx.lineTo(x + b * 0.7, t.y + 11 + b * 0.7); }
+        if (j === 1) ctx.rect(x + b * 0.28, t.y + 11 + b * 0.28, b * 0.44, b * 0.44);
+        if (j === 2) { ctx.moveTo(x + b * 0.3, t.y + 11 + b * 0.3); ctx.lineTo(x + b * 0.7, t.y + 11 + b * 0.7); ctx.moveTo(x + b * 0.7, t.y + 11 + b * 0.3); ctx.lineTo(x + b * 0.3, t.y + 11 + b * 0.7); }
+        ctx.stroke();
+      }
+      const size = head * 0.6;
+      ctx.fillStyle = hexLuminance(pal.accent) > 0.5 ? '#101010' : '#ffffff';
+      ctx.part(`name:${member.id}`, ['name'], () => fitText(ctx, member.name, t.x + 16, t.y + 6 + head * 0.7, t.w - 40 - b * 3, size, strong, 12));
+      const score = card.scoreOf(member);
+      const low = 40;
+      const box = { x: t.x + 9, y: t.y + head + 11, w: t.w - 18, h: t.h - head - 20 - low };
+      raised(box.x - 3, box.y - 3, box.w + 6, box.h + 6, light, true);
+      card.photo(member, box);
+      const y = t.y + t.h - 14;
+      let used = 0;
+      ctx.fillStyle = '#101010';
+      if (score) {
+        // A loading bar as long as the score is high
+        ctx.font = strong(23);
+        used = ctx.measureText(score).width + 14;
+        ctx.part(`score:${member.id}`, ['score'], () => ctx.fillText(score, t.x + 14, y));
+        const full = t.w - used - 30;
+        raised(t.x + 14 + used, y - 20, full, 24, '#ffffff', true);
+        ctx.fillStyle = pal.accent;
+        const cells = Math.floor((full - 8) / 13);
+        for (let j = 0; j < Math.round((cells * normalizeScore(member.score)) / 10); j++) ctx.fillRect(t.x + 19 + used + j * 13, y - 15, 10, 14);
+      } else drawNote(card, member, t.x + 14, y, t.w - 28, 18, '#101010');
+    });
+    raised(0, height - bar, width, bar, light);
+    raised(10, height - bar + 9, 118, bar - 18, light);
+    ctx.fillStyle = '#101010';
+    ctx.font = strong(24);
+    ctx.textAlign = 'center';
+    ctx.fillText('Start', 69, height - bar / 2 + 8);
+    ctx.textAlign = 'right';
+    ctx.font = softFont(500)(20);
+    const right = truncateText(ctx, [card.show, card.date, card.average, card.credit].filter(Boolean).join('   '), width * 0.5);
+    const rightW = ctx.measureText(right).width;
+    raised(width - rightW - 40, height - bar + 9, rightW + 30, bar - 18, light, true);
+    ctx.fillStyle = '#101010';
+    ctx.part('details', ['show', 'date', 'average', 'caption', 'handle'], () => ctx.fillText(right, width - 25, height - bar / 2 + 7));
+    ctx.textAlign = 'left';
+    const w = Math.min(420, width - rightW - 200);
+    raised(140, height - bar + 9, w, bar - 18, mixHex(light, '#ffffff', 0.35), true);
+    ctx.fillStyle = '#101010';
+    ctx.part('title', ['group', 'title'], () => fitText(ctx, [card.group, card.title === card.group ? '' : card.title].filter(Boolean).join(' '), 154, height - bar / 2 + 8, w - 28, 23, strong, 12));
+  }
+
+  function drawPodium(card) {
+    const { ctx, layout, pal, settings } = card;
+    const { width, steps } = layout;
+    drawHeading(card, { x: 30, y: 82, w: width - 60, size: 86, small: 23, gap: 1.55, font: boldFont, align: 'center' });
+    const metal = settings.cardMark ? [pal.accent, mixHex(pal.accent, pal.bg, 0.35), mixHex(pal.accent, pal.bg, 0.6)] : ['#ffcf3f', '#cfd6e4', '#e29a62'];
+    card.tiles(({ member, place }, i, t) => {
+      const score = card.scoreOf(member);
+      if (i > 2) {
+        card.photo(member, t);
+        const size = clamp(t.w * 0.12, 17, 28);
+        ctx.save();
+        const dark = hexLuminance(pal.bg) > 0.4 || hexLuminance(normalizeHexColor(pal.ink, '#ffffff')) < 0.4;
+        ctx.fillStyle = dark ? '#17121f' : mixHex(pal.bg, '#000000', 0.25);
+        ctx.part(`name:${member.id}`, ['name', 'score'], () => {
+          ctx.fillRect(t.x, t.y + t.h - size * 1.6, t.w, size * 1.6);
+          ctx.fillStyle = dark ? '#ffffff' : pal.ink;
+          fitText(ctx, [place || '', member.name, score].filter(Boolean).join('  '), t.x + 10, t.y + t.h - size * 0.48, t.w - 20, size, plainFont, 11);
+        }, { x: t.x, y: t.y + t.h - size * 1.6, w: t.w, h: size * 1.6 });
+        ctx.restore();
+        return;
+      }
+      const color = metal[i];
+      const ink = hexLuminance(color) > 0.3 ? '#17121f' : '#ffffff';
+      const step = steps[i];
+      card.photo(member, t);
+      const g = ctx.createLinearGradient(0, t.y + t.h, 0, t.y + t.h + step);
+      g.addColorStop(0, color);
+      g.addColorStop(1, mixHex(color, '#000000', 0.28));
+      ctx.fillStyle = g;
+      ctx.fillRect(t.x - 5, t.y + t.h, t.w + 10, step);
+      ctx.fillStyle = ink;
+      const size = Math.min(step * 0.62, 78);
+      let used = 0;
+      if (score) {
+        ctx.font = boldFont(fitSize(ctx, score, t.w * 0.42, size * 1.15, boldFont, 20));
+        used = ctx.measureText(score).width + 12;
+        ctx.textAlign = 'right';
+        ctx.part(`score:${member.id}`, ['score'], () => ctx.fillText(score, t.x + t.w - 12, t.y + t.h + step * 0.5 + size * 0.4));
+        ctx.textAlign = 'left';
+      }
+      ctx.part(`name:${member.id}`, ['name'], () => fitText(ctx, member.name, t.x + 14, t.y + t.h + step * 0.5 + size * 0.36, t.w - 30 - used, size * 0.8, boldFont, 18));
+    });
+  }
+
+  function drawProfile(card) {
+    const { ctx, layout, pal } = card;
+    const { width } = layout;
+    drawHeading(card, { x: 32, y: 78, w: width - 64, size: 76, small: 22, gap: 1.55, font: softFont(800) });
+    const panel = hexLuminance(pal.bg) > 0.4 ? mixHex(pal.bg, '#ffffff', 0.72) : mixHex(pal.bg, '#ffffff', 0.1);
+    card.tiles(({ member }, i, t) => {
+      const w = layout.info * (t.w / layout.photo);
+      const round = card.settings.cardRound || 0;
+      ctx.fillStyle = panel;
+      roundRectPath(ctx, t.x, t.y, t.w + w, t.h, round);
+      ctx.fill();
+      ctx.save();
+      roundRectPath(ctx, t.x, t.y, t.w + w, t.h, round);
+      ctx.clip();
+      card.photo(member, t);
+      ctx.restore();
+      const x = t.x + t.w + clamp(w * 0.07, 12, 30);
+      const room = t.x + t.w + w - x - 14;
+      const size = clamp(Math.min(t.h * 0.2, w * 0.17), 20, 62);
+      const score = card.scoreOf(member);
+      let y = t.y + t.h * 0.5 - (score ? size * 0.55 : 0);
+      ctx.fillStyle = pal.ink;
+      ctx.part(`name:${member.id}`, ['name'], () => fitText(ctx, member.name, x, y, room, size, softFont(800), 14));
+      if (score) {
+        y += size * 1.45;
+        ctx.fillStyle = pal.accent;
+        ctx.part(`score:${member.id}`, ['score'], () => fitText(ctx, score, x, y, room, size * 1.35, softFont(800), 18));
+        const at = y + size * 0.32;
+        ctx.fillStyle = mixHex(panel, pal.ink, 0.16);
+        roundRectPath(ctx, x, at, room, size * 0.17, size * 0.085);
+        ctx.fill();
+        ctx.fillStyle = pal.accent;
+        roundRectPath(ctx, x, at, Math.max(size * 0.17, room * (normalizeScore(member.score) / 10)), size * 0.17, size * 0.085);
+        ctx.fill();
+        y = at + size * 0.17;
+      }
+      drawNote(card, member, x, y + size * 0.72, room, clamp(size * 0.42, 14, 24), pal.sub);
+    });
+  }
+
+  const MORE_LOOK_DRAWERS = { cover: drawCover, clean: drawClean, scrapbook: drawScrapbook, contact: drawContact, blocks: drawBlocks, desktop: drawDesktop, podium: drawPodium, profile: drawProfile };
 
   // =========================================================================
   // App only: Sort. One big picture, and a key for each member.
@@ -12421,47 +13847,6 @@
     one: [[0, 0, 38, 46]],
   };
 
-  // Ready-made cards, drawn small beside the preview. Each is only a set of settings.
-  const CARD_VERSIONS = [
-    { name: 'Music show, 3 side by side', values: { cardLayout: 'musicshow', photoSize: 'big', cardArrange: 'side', cardPictures: 3 } },
-    { name: 'Photocards, main and small', values: { cardLayout: 'photocard', photoSize: 'big', cardArrange: 'main', cardPictures: 3 } },
-    { name: 'Lookbook, film strip', values: { cardLayout: 'lookbook', photoSize: 'big', cardArrange: 'film', cardPictures: 4 } },
-    { name: 'Photo wall, main and small', values: { cardLayout: 'wall', cardArrange: 'main', cardPictures: 3 } },
-    { name: 'Photocards, one each', values: { cardLayout: 'photocard', photoSize: 'big', cardArrange: 'one' } },
-    { name: 'Lookbook, 2 side by side', values: { cardLayout: 'lookbook', photoSize: 'big', cardArrange: 'side', cardPictures: 2 } },
-    { name: 'Classic grid', values: { cardLayout: 'grid', cardArrange: 'one' } },
-    { name: 'Tier list', values: { cardLayout: 'tierlist', cardArrange: 'one' } },
-  ];
-
-  function ownVersions() {
-    return settings.setups
-      .map((x) => ({ name: x.name, own: true, values: pickSetupValues(x.values, CARD_SETUP_KEYS) }))
-      .filter((x) => Object.keys(x.values).length > 0);
-  }
-
-  const versionInUse = (v) => Object.entries(v.values).every(([k, value]) => sameValue(settings[k], value));
-
-  // Card options belong to the settings, but Undo covers them too
-  function setCard(patch) {
-    edit('card options', () => patchSettings(patch));
-    renderActiveTab();
-  }
-
-  function setVersions(setups) {
-    patchSettings({ setups });
-    renderActiveTab();
-  }
-
-  function useVersion(v) {
-    view.spot = null;
-    setCard(v.values);
-  }
-
-  function stepVersion(by) {
-    const all = [...CARD_VERSIONS, ...ownVersions()];
-    const at = all.findIndex(versionInUse);
-    useVersion(all[(at + by + all.length + (at < 0 && by < 0 ? 1 : 0)) % all.length]);
-  }
 
   function setCardCount(n) {
     view.spot = null;
@@ -12476,9 +13861,7 @@
 
   // The members a card shows, in its order
   function cardPeople() {
-    const shown = stageForCard(session);
-    const members = shown.order.map((id) => ({ ...shown.members[id], id })).filter((m) => settings.includeMissing || m.frameId);
-    return lookOrder(withEdits(settings), members).map((x) => x.member.id);
+    return peopleOn(settings);
   }
 
   function cardMember() {
@@ -12486,12 +13869,16 @@
     return isEachCard() && people.length ? people[((view.page % people.length) + people.length) % people.length] : '';
   }
 
-  // `soloId` draws a card about one member
-  function paintCard(values, { scale = 1, small = false, soloId = '' } = {}) {
+  // `soloId` draws a card about one member. `places` are the ones kept with an own preset.
+  function paintCard(values, { scale = 1, small = false, soloId = '', places = null } = {}) {
     const shown = stageForCard(session);
     if (soloId) shown.order = [soloId];
     const name = session.cardEdits.words.group ?? groupNameOf(session);
     const how = withEdits(values);
+    if (places) {
+      how.edits = JSON.parse(JSON.stringify(session.cardEdits));
+      putPlaces(how.edits, places, peopleOn(values), () => 'x');
+    }
     if (isLookLayout(values.cardLayout)) return renderLookCard(shown, how, name, { scale, small, soloId });
     return (values.cardLayout === 'tierlist' ? renderTierListCard : renderCard)(shown, how, name, { scale, small });
   }
@@ -12633,65 +14020,17 @@
     renderActiveTab();
   }
 
-  // --- The versions, drawn from the thumbnails ---
-  const smallCards = new Map(); // version name to { key, canvas }
+  const cardFolds = new Set(['colors']); // Open sections of the side panel
 
-  function versionButton(v) {
-    const slot = h('span', { className: 'mini' });
-    const old = smallCards.get(v.name);
-    const values = { ...settings, ...v.values };
-    const what = stableText([session.videoId, values, session.members, session.stars, session.crops, session.sorted.length, session.meta, session.order, session.cardEdits, cardMember()]);
-    if (old) slot.append(old.canvas);
-    if (!old || old.key !== what) miniQueue.push({ slot, v, values, what });
-    const inUse = versionInUse(v);
-    const button = pressable([slot, h('span', { text: v.name })], inUse, () => useVersion(v), { title: v.name });
-    if (!v.own) return button;
-    return h('div', { className: 'own' }, button, h('button', {
-      className: 'flat', text: '×', 'aria-label': `Delete the version ${v.name}`,
-      on: { click: (e) => armInlineConfirm(`version-${v.name}`, e.currentTarget, 'Delete?', () => setVersions(settings.setups.filter((x) => x.name !== v.name))) },
-    }));
-  }
-
-  let miniQueue = [];
-  let miniTurn = 0;
-
-  async function drawMinis() {
-    const turn = ++miniTurn;
-    const queue = miniQueue;
-    miniQueue = [];
-    // Let the big card go first
-    await new Promise((resolve) => trackTimeout(resolve, 60));
-    for (const { slot, v, values, what } of queue) {
-      if (turn !== miniTurn || !session || activeTab !== 'card') return;
-      try {
-        const wide = values.cardLayout === 'tierlist' ? 1440 : 1080;
-        const canvas = await paintCard(values, { scale: 300 / wide, small: true, soloId: values.cardEach || values.cardLayout === 'solo' ? cardMember() : '' });
-        if (turn !== miniTurn) return;
-        smallCards.set(v.name, { key: what, canvas });
-        slot.replaceChildren(canvas);
-      } catch (_) {
-        // The big preview reports what is wrong
-      }
-      await new Promise((resolve) => trackTimeout(resolve, 0));
-    }
-  }
-
-  function saveVersion(name) {
-    const values = pickSetupValues(settings, CARD_SETUP_KEYS);
-    const others = settings.setups.filter((x) => x.name.toLowerCase() !== name.toLowerCase());
-    if (others.length >= MAX_SETUPS) {
-      showDrawerToast(`Delete a saved version first. ${MAX_SETUPS} is the most.`, 'warn');
-      return;
-    }
-    setVersions([...others, { name, values }]);
-    showDrawerToast(`Saved the version “${name}”`, 'info');
-  }
-
-  const cardFolds = new Set(); // Open sections of the side panel
-
-  function fold(id, title, ...children) {
-    const box = h('details', { open: cardFolds.has(id) }, h('summary', { text: title }), h('div', { className: 'fold' }, children));
-    box.addEventListener('toggle', () => { if (box.open) cardFolds.add(id); else cardFolds.delete(id); });
+  // `make` builds what is inside, only when it is open
+  function fold(id, title, make) {
+    const inside = h('div', { className: 'fold' }, cardFolds.has(id) && make());
+    const box = h('details', { open: cardFolds.has(id) }, h('summary', { text: title }), inside);
+    box.addEventListener('toggle', () => {
+      if (box.open) cardFolds.add(id);
+      else cardFolds.delete(id);
+      if (box.open && !inside.firstChild) inside.append(...[make()].flat(Infinity).filter(Boolean));
+    });
     return box;
   }
 
@@ -12728,13 +14067,6 @@
     const number = (name, label, step, opts) => slider(label, settings[name], [...CARD_NUMBERS[name], step], (v) => edit('spacing', () => patchSettings({ [name]: v }), `number:${name}`), { reset: 0, ...opts });
     const own = (name, label, fallback) => colorField(label, settings[name], fallback, (v, once) => edit('colors', () => patchSettings({ [name]: v }), once), `color:${name}`);
 
-    const versions = h('div', { className: 'vers', 'data-scroll': 'versions', 'aria-label': 'Versions' },
-      [...CARD_VERSIONS, ...ownVersions()].map(versionButton),
-      h('input', {
-        type: 'text', maxlength: 40, placeholder: 'Save as…', 'aria-label': 'Name this version to save it', title: 'Type a name and press Enter to keep these card options',
-        on: { keydown: (e) => { if (e.key === 'Enter' && e.target.value.trim()) { e.preventDefault(); e.target.blur(); saveVersion(e.target.value.trim()); } } },
-      }));
-
     const arrange = h('div', { className: 'arr' }, SETTING_OPTIONS.cardArrange.map(([id, label]) => {
       const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
       icon.setAttribute('viewBox', '0 0 38 46');
@@ -12747,36 +14079,59 @@
       return pressable([icon, label], settings.cardArrange === id, () => { view.spot = null; setCard({ cardArrange: id, ...(id !== 'one' && settings.cardPictures < 2 ? { cardPictures: 3 } : {}) }); });
     }));
 
-    const details = [
-      toggle('showScores', 'Scores'), toggle('showAverage', 'Average'), toggle('showMvp', 'Best member'), toggle('showNotesOnCard', 'Notes and tags'),
+    const details = () => [
+      toggle('showAverage', 'Average'), toggle('showMvp', 'Best member'), toggle('showNotesOnCard', 'Notes and tags'),
       toggle('includeMissing', 'Members without pictures'), !isLook && toggle('showRankStrip', 'Top 3 line'), toggle('showVideoUrlOnCard', 'Video link'),
-      h('div', { className: 'seg', role: 'group', 'aria-label': 'Scores as' }, [['score', 'Numbers'], ['tier', 'Letters']].map(([id, label]) => pressable(label, settings.ratingMode === id, () => setCard({ ratingMode: id })))),
       textField('cardFooter', 'Caption', 80, 'Best stage of the era'), textField('cardEraBadge', 'Badge', 24, 'Comeback, Encore, Tour'), textField('handle', 'Your handle', 40, '@name'),
     ];
-    const pal = lookPalette(layout, null);
-    const colors = [
-      hasSizes && select('lookColors', 'Colors'),
-      isLook && own('cardBack', 'Background', pal.bg),
-      isLook && own('cardInk', 'Text', pal.ink),
-      isLook && own('cardMark', 'Accent', pal.accent),
-      !isLook && select('cardTheme', 'Color'),
-      !isLook && settings.cardTheme === 'custom' && h('div', { className: 'row' }, [['customThemeBg', 'Background'], ['customThemeAccent', 'Accent']].map(([k, label]) => {
+    const pal = nowColors();
+    const cap = (v) => v || 'Usual';
+    const colors = () => [
+      colorChips(),
+      own('cardBack', 'Background', pal.bg),
+      settings.cardBack && own('cardBack2', 'Fade to', settings.cardBack),
+      own('cardInk', 'Text', pal.ink),
+      own('cardMark', 'Accent', pal.accent),
+      !isLook && !settings.cardBack && select('cardTheme', 'Classic colors'),
+      !isLook && !settings.cardBack && settings.cardTheme === 'custom' && h('div', { className: 'row' }, [['customThemeBg', 'Background'], ['customThemeAccent', 'Accent']].map(([k, label]) => {
         const input = h('input', { type: 'color', value: settings[k], 'aria-label': label });
         input.addEventListener('input', () => { edit('colors', () => patchSettings({ [k]: input.value }), `color:${k}`); refreshPreview(true); });
         input.addEventListener('change', () => renderActiveTab());
         return h('label', { className: 'row' }, input, label);
       })),
-      !isLook && h('label', { className: 'field' }, 'Frame', (() => {
-        const pick = h('select', { 'aria-label': 'Frame' }, [['none', 'None'], ['thin', 'Thin line'], ['double', 'Double line'], ['glow', 'Soft glow']].map(([v, t]) => new Option(t, v)));
+    ].filter(Boolean);
+    const percentOf = (name, label, low, high, step) => slider(label, settings[name] || 100, [low, high, step], (v) => edit('sizes', () => patchSettings({ [name]: v === 100 ? 0 : v }), `number:${name}`), { show: (v) => `${v}%`, reset: 100 });
+    const letters = () => [fontChips(), percentOf('cardTextSize', 'Size', 70, 140, 5), toggle('cardCaps', 'Capital letters')];
+    const back = () => [patternChips(), !['own', 'none'].includes(settings.cardPattern) && percentOf('cardPatternPower', 'Strength', 20, 200, 10)].filter(Boolean);
+    const isWall = layout !== 'tierlist';
+    const photos = () => [
+      filterChips(), cutChips(),
+      number('cardLine', 'Line', 1, { show: cap }),
+      settings.cardLine > 0 && own('cardLineColor', 'Line color', pal.ink),
+      isWall && number('cardShadow', 'Shadow', 2, { show: (v) => v || 'None' }),
+      isWall && number('cardTilt', 'Tilt', 0.5, { show: (v) => (v ? `${v}°` : 'None') }),
+    ].filter(Boolean);
+    const scores = () => [
+      scoreChips(),
+      settings.cardScoreStyle !== 'own' && h('div', { className: 'seg wrap', role: 'group', 'aria-label': 'Where the score sits' }, SETTING_OPTIONS.cardScoreSpot.map(([id, label]) => pressable(label, settings.cardScoreSpot === id, () => setCard({ cardScoreSpot: id })))),
+      toggle('showScores', 'Scores'), toggle('showNames', 'Names'),
+      h('div', { className: 'seg', role: 'group', 'aria-label': 'Scores as' }, [['score', 'Numbers'], ['tier', 'Letters']].map(([id, label]) => pressable(label, settings.ratingMode === id, () => setCard({ ratingMode: id })))),
+    ].filter(Boolean);
+    const frames = () => [
+      frameChips(),
+      !isLook && settings.cardFrame === 'none' && h('label', { className: 'field' }, 'Classic frame', (() => {
+        const pick = h('select', { 'aria-label': 'Classic frame' }, [['none', 'None'], ['thin', 'Thin line'], ['double', 'Double line'], ['glow', 'Soft glow']].map(([v, t]) => new Option(t, v)));
         pick.value = settings.cardAccentFrame;
         pick.addEventListener('change', () => setCard({ cardAccentFrame: pick.value }));
         return pick;
       })()),
+      finishChips(),
       !isLook && settings.handle && toggle('cardWatermark', 'Faint handle across the card'),
     ].filter(Boolean);
-    const spacing = [
-      layout !== 'tierlist' && number('cardGap', 'Space', 1, { show: (v) => v || 'Usual' }),
-      number('cardRound', 'Corners', 1, { show: (v) => v || 'Usual' }),
+    const spacing = () => [
+      isWall && number('cardGap', 'Space', 1, { show: cap }),
+      isWall && layout !== 'cover' && number('cardEdge', 'Edges', 1, { show: cap }),
+      number('cardRound', 'Corners', 1, { show: cap }),
       count > 1 && ['main', 'film'].includes(settings.cardArrange) && slider('Main picture', settings.cardShare || (settings.cardArrange === 'film' ? 70 : 67), [40, 85, 1], (v) => edit('spacing', () => patchSettings({ cardShare: v }), 'number:cardShare'), { show: (v) => `${v}%`, reset: 0 }),
       layout === 'grid' && select('cardColumns', 'Columns'),
     ].filter(Boolean);
@@ -12805,11 +14160,16 @@
         h('span', { text: placeName(cardMember()) }),
         h('button', { text: '›', 'aria-label': 'Next member', on: { click: () => { view.page++; renderActiveTab(); } } }),
         h('button', { className: 'push', text: `Save all ${people.length}`, on: { click: saveEveryCard } })),
+      fold('colors', 'Colors', colors),
+      fold('letters', 'Lettering', letters),
+      fold('back', 'Background', back),
+      fold('photos', 'Photos', photos),
+      fold('scores', 'Scores and names', scores),
+      fold('frames', 'Frame and finish', frames),
       fold('details', 'Text on the card', details),
-      colors.length > 0 && fold('colors', 'Colors', colors),
       fold('spacing', 'Spacing and corners', spacing),
-      fold('order', 'Order of members', orderList(), ordered),
-      fold('more', 'More', h('button', { text: 'Copy as text', on: { click: copyCardText } }), h('button', { text: 'Save scores and links (JSON)', on: { click: saveStageData } }), renderFolderRow(token)),
+      fold('order', 'Order of members', () => [orderList(), ordered]),
+      fold('more', 'More', () => [h('button', { text: 'Copy as text', on: { click: copyCardText } }), h('button', { text: 'Save scores and links (JSON)', on: { click: saveStageData } }), renderFolderRow(token)]),
       h('div', { className: 'finals' },
         h('span', { className: 'sub size-note' }),
         h('button', { className: 'go', on: { click: copyCard } }, 'Copy picture ', key('Enter')),
@@ -12821,7 +14181,8 @@
     const before = screenEl.querySelector('.prev .sheet');
     if (before) box.append(before);
     mid.append(box);
-    screenEl.replaceChildren(h('section', { className: 'cardv' }, versions, mid, side));
+    noteStage();
+    screenEl.replaceChildren(view.gallery ? h('section', { className: 'cardv is-picking' }, gallery(), mid) : h('section', { className: 'cardv' }, versionList(), mid, side));
     refreshPreview();
     drawMinis();
   }
@@ -12845,10 +14206,11 @@
     const undo = ['Z', 'Undo', () => timeTravel(true)];
     const copy = ['Enter', 'Copy picture', copyCard];
     const done = ['Esc', 'Done', escapeFrom()];
+    if (view.gallery) return [['← →', 'Presets'], ['R', 'Shuffle', shuffle], ['Esc', 'Done', escapeFrom()], undo, copy];
     if (picked('picture')) return [['← →', 'Try other pictures'], ['Drag', 'Move in its frame'], ['Scroll', 'Zoom'], ['Del', 'Take it off'], done, undo];
     if (picked('add')) return [['Click', 'Add a picture'], done];
     if (view.spot) return [['← → ↑ ↓', 'Move a little'], ['+ −', 'Size'], ['Shift', 'Keep the shape or line'], ['Alt', 'No guides'], ['Del', picked('extra') ? 'Delete' : 'Hide'], done, undo];
-    return [['← →', isEachCard() ? 'Members' : 'Versions'], ['1 to 5', 'Pictures each'], ['M', isFree() ? 'Trade places' : 'Move freely', () => setFree(!isFree())], ['A', 'Add text', addText], undo, copy, ['S', 'Save PNG', saveCard]];
+    return [['← →', isEachCard() ? 'Members' : 'Presets'], ['P', 'All presets', () => openGallery()], ['R', 'Shuffle', shuffle], ['1 to 5', 'Pictures each'], ['M', isFree() ? 'Trade places' : 'Move freely', () => setFree(!isFree())], ['A', 'Add text', addText], undo, copy, ['S', 'Save PNG', saveCard]];
   }
 
   function cardKey(event, code) {
@@ -12858,11 +14220,12 @@
     if (digit >= 1 && digit <= MAX_CARD_PICTURES) return () => setCardCount(digit);
     const step = (by) => () => {
       if (picked('picture')) tryPicture(by);
-      else if (isEachCard()) { view.page += by; renderActiveTab(); } else stepVersion(by);
+      else if (isEachCard() && !view.gallery) { view.page += by; renderActiveTab(); } else stepVersion(by);
     };
     return {
       ArrowLeft: step(-1), ArrowRight: step(1), ArrowUp: () => stepVersion(-1), ArrowDown: () => stepVersion(1),
       KeyT: () => setCard({ cardGroup: !settings.cardGroup }), KeyO: () => setCard(settings.cardLayout === 'solo' ? { cardLayout: 'wall' } : { cardEach: !settings.cardEach }),
+      KeyP: () => openGallery(!view.gallery), KeyR: shuffle,
       KeyM: () => setFree(!isFree()), KeyA: addText,
       KeyS: saveCard, Enter: copyCard, NumpadEnter: copyCard,
     }[code];
@@ -12936,6 +14299,352 @@
     list.addEventListener('pointercancel', () => finish(false));
     list.addEventListener('lostpointercapture', () => finish(false));
   }
+
+  // =========================================================================
+  // App only: picking, mixing and saving ready-made cards, and the choices of the Card page's side panel
+  // =========================================================================
+  const locks = new Set(); // What Shuffle leaves alone
+  let presetGroup = 'all';
+  tidyPresets(settings); // In a new browser there are no stored settings to tidy yet
+
+  const ownVersions = () => settings.cardPresets.map((x) => ({ ...x, own: true }));
+  const everyVersion = () => [...ownVersions(), ...CARD_VERSIONS];
+  const isStarred = (v) => settings.cardStars.includes(v.id);
+  // The ones beside the card: the person's own, then the starred
+  const nearVersions = () => [...ownVersions(), ...CARD_VERSIONS.filter(isStarred)];
+
+  function versionInUse(v) {
+    if (v.own && v.places && settings.cardPreset !== v.id) return false;
+    return Object.entries(v.values).every(([k, value]) => sameValue(settings[k], value));
+  }
+
+  // Everyone on the card in the order these card options put them in
+  function peopleOn(values) {
+    const shown = stageForCard(session);
+    const members = shown.order.map((id) => ({ ...shown.members[id], id })).filter((m) => values.includeMissing || m.frameId);
+    return lookOrder(withEdits(values), members).map((x) => x.member.id);
+  }
+
+  // Card options belong to the settings, but Undo covers them too
+  function setCard(patch) {
+    edit('card options', () => patchSettings(patch));
+    renderActiveTab();
+  }
+
+  function useVersion(v) {
+    view.spot = null;
+    edit(v.name, (s) => {
+      patchSettings({ ...v.values, cardPreset: v.own ? v.id : '' });
+      if (v.places) putPlaces(s.cardEdits, v.places, peopleOn(settings), () => genId('x'));
+    });
+    renderActiveTab();
+  }
+
+  function stepVersion(by) {
+    const all = view.gallery ? shownVersions() : nearVersions();
+    if (!all.length) return;
+    const at = all.findIndex(versionInUse);
+    useVersion(all[(at + by + all.length + (at < 0 && by < 0 ? 1 : 0)) % all.length]);
+    const now = screenEl.querySelector('.pick [aria-pressed="true"]');
+    if (now) now.scrollIntoView({ block: 'nearest' });
+  }
+
+  function shuffle() {
+    view.spot = null;
+    edit('shuffle', () => patchSettings({ ...shuffleCard(settings, [...locks]), cardPreset: '' }));
+    renderActiveTab();
+  }
+
+  // --- Own ready-made cards ---
+  function setPresets(cardPresets, more = {}) {
+    patchSettings({ cardPresets, ...more });
+    renderActiveTab();
+  }
+
+  function cardNow() {
+    const places = takePlaces(session.cardEdits, cardKeyOf(settings), peopleOn(settings));
+    return { values: pickSetupValues(settings, CARD_SETUP_KEYS), ...(places ? { places } : {}) };
+  }
+
+  function savePreset(name) {
+    const list = settings.cardPresets;
+    const same = list.find((x) => x.name.toLowerCase() === name.toLowerCase());
+    if (same) {
+      updatePreset(same.id);
+      return;
+    }
+    if (list.length >= MAX_CARD_PRESETS) {
+      showDrawerToast(`Delete one of yours first. ${MAX_CARD_PRESETS} is the most.`, 'warn');
+      return;
+    }
+    const now = { id: genId('p'), name, ...cardNow() };
+    setPresets([now, ...list], { cardPreset: now.id });
+    showDrawerToast(now.places ? `Saved “${name}”, with the places and texts you set` : `Saved “${name}”`, 'info');
+  }
+
+  function updatePreset(id) {
+    const now = cardNow();
+    const old = settings.cardPresets.find((x) => x.id === id);
+    setPresets(settings.cardPresets.map((x) => (x.id === id ? { id, name: x.name, ...now } : x)), { cardPreset: id });
+    showDrawerToast(`“${old.name}” now looks like this card`, 'info');
+  }
+
+  // The own one that was picked last, when the card has changed since
+  function changedPreset() {
+    const v = settings.cardPresets.find((x) => x.id === settings.cardPreset);
+    return v && !versionInUse({ ...v, own: true }) ? v : null;
+  }
+
+  function presetMenu(event, v) {
+    const list = settings.cardPresets;
+    const at = list.findIndex((x) => x.id === v.id);
+    const moveTo = (to) => { const next = list.filter((x) => x.id !== v.id); next.splice(to, 0, list[at]); setPresets(next); };
+    openMenu(event, v.name, [
+      ['Make it look like this card', () => updatePreset(v.id)],
+      ['Rename', () => { view.renaming = v.id; renderActiveTab(); }],
+      list.length < MAX_CARD_PRESETS && ['Make a copy', () => { const next = [...list]; next.splice(at + 1, 0, { ...list[at], id: genId('p'), name: `${v.name.slice(0, 35)} copy` }); setPresets(next); }],
+      at > 0 && ['Move to the top', () => moveTo(0)],
+      at > 0 && ['Move up', () => moveTo(at - 1)],
+      at < list.length - 1 && ['Move down', () => moveTo(at + 1)],
+      v.places && ['Forget the places and texts in it', () => setPresets(list.map(({ places, ...x }) => (x.id === v.id ? x : { ...x, ...(places ? { places } : {}) })))],
+      ['Delete…', () => openMenu(event, `Delete “${v.name}”?`, [
+        ['Delete it', () => setPresets(list.filter((x) => x.id !== v.id))],
+        ['Keep it', () => {}],
+      ])],
+    ]);
+  }
+
+  function toggleStar(v) {
+    const { cardStars } = settings;
+    patchSettings({ cardStars: isStarred(v) ? cardStars.filter((id) => id !== v.id) : [...cardStars, v.id] });
+    renderActiveTab();
+  }
+
+  // --- Drawn small, from the thumbnails ---
+  const smallCards = new Map(); // id to { key, canvas }
+  let miniQueue = [];
+  let miniTurn = 0;
+  let stageNow = ''; // Everything of the stage that shows on a card, as text
+
+  function versionButton(v) {
+    const slot = h('span', { className: 'mini' });
+    const old = smallCards.get(v.id);
+    const values = { ...settings, ...v.values };
+    const what = stageNow + stableText([v.values, v.places]);
+    if (old) slot.append(old.canvas);
+    if (!old || old.key !== what) miniQueue.push({ slot, v, values, what });
+    if (v.own && view.renaming === v.id) {
+      const done = (keep) => {
+        const name = input.value.trim().slice(0, 40);
+        if (view.renaming !== v.id) return;
+        view.renaming = '';
+        setPresets(settings.cardPresets.map((x) => (x.id === v.id && keep && name ? { ...x, name } : x)));
+      };
+      const input = h('input', {
+        type: 'text', maxlength: 40, 'aria-label': 'New name',
+        on: { blur: () => done(true), keydown: (e) => { if (e.key === 'Enter' || e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); done(e.key === 'Enter'); } } },
+      });
+      input.value = v.name;
+      queueMicrotask(() => { input.focus(); input.select(); });
+      return h('div', { className: 'own' }, slot, input);
+    }
+    const button = pressable([slot, h('span', { text: v.name })], versionInUse(v), () => useVersion(v), { title: v.name });
+    if (v.own) button.addEventListener('contextmenu', (e) => presetMenu(e, v));
+    const extra = v.own
+      ? h('button', { className: 'flat', text: '⋯', title: 'Rename, copy, move or delete', 'aria-label': `Options for ${v.name}`, on: { click: (e) => { e.stopPropagation(); presetMenu(e, v); } } })
+      : h('button', { className: `flat star ${isStarred(v) ? 'on' : ''}`, text: isStarred(v) ? '★' : '☆', title: isStarred(v) ? 'Take it away from beside the card' : 'Keep it beside the card', 'aria-pressed': String(isStarred(v)), 'aria-label': `Star ${v.name}`, on: { click: () => toggleStar(v) } });
+    return h('div', { className: 'own' }, button, extra);
+  }
+
+  function noteStage() {
+    const { cardLayout, cardPreset, cardPresets, cardStars, ...rest } = settings;
+    stageNow = stableText([session.videoId, rest, session.members, session.stars, session.crops, session.sorted.length, session.meta, session.order, session.cardEdits, cardMember()]);
+  }
+
+  async function drawMinis() {
+    const turn = ++miniTurn;
+    const queue = miniQueue;
+    miniQueue = [];
+    // Let the big card go first
+    await new Promise((resolve) => trackTimeout(resolve, 60));
+    for (const { slot, v, values, what } of queue) {
+      if (turn !== miniTurn || !session || activeTab !== 'card') return;
+      try {
+        const wide = values.cardLayout === 'tierlist' ? 1440 : 1080;
+        const canvas = await paintCard(values, { scale: 340 / wide, small: true, places: v.places, soloId: values.cardEach || values.cardLayout === 'solo' ? cardMember() : '' });
+        if (turn !== miniTurn) return;
+        smallCards.set(v.id, { key: what, canvas });
+        slot.replaceChildren(canvas);
+      } catch (_) {
+        // The big preview reports what is wrong
+      }
+      await new Promise((resolve) => trackTimeout(resolve, 0));
+    }
+  }
+
+  // --- All of them at once ---
+  function shownVersions() {
+    if (presetGroup === 'mine') return ownVersions();
+    if (presetGroup === 'star') return CARD_VERSIONS.filter(isStarred);
+    if (presetGroup === 'all') return everyVersion();
+    return CARD_VERSIONS.filter((v) => v.groups.includes(presetGroup));
+  }
+
+  function openGallery(open = true) {
+    view.gallery = open;
+    view.spot = null;
+    renderActiveTab();
+  }
+
+  function shuffleBar() {
+    return h('div', { className: 'row shuf' },
+      h('button', { on: { click: shuffle }, title: 'A new card at random. Press again for another one, or Z to go back.' }, 'Shuffle ', key('R')),
+      h('span', { className: 'sub', text: 'but keep' }),
+      h('div', { className: 'seg', role: 'group', 'aria-label': 'What Shuffle keeps' }, SHUFFLE_LOCKS.map(([id, label]) =>
+        pressable(label, locks.has(id), () => { if (!locks.delete(id)) locks.add(id); renderActiveTab(); }))));
+  }
+
+  function saveField() {
+    const changed = changedPreset();
+    return [
+      changed && h('button', { className: 'keep', text: `Save changes to “${changed.name}”`, on: { click: () => updatePreset(changed.id) } }),
+      h('input', {
+        type: 'text', maxlength: 40, placeholder: 'Save as…', 'aria-label': 'Save this card as your own preset', title: 'Type a name and press Enter. It also keeps where you put things and the texts you added.', 'data-focus': 'save-preset',
+        on: { keydown: (e) => { if (e.key === 'Enter' && e.target.value.trim()) { e.preventDefault(); const name = e.target.value.trim(); e.target.value = ''; e.target.blur(); savePreset(name); } } },
+      }),
+    ];
+  }
+
+  function versionList() {
+    return h('div', { className: 'vers', 'data-scroll': 'versions', role: 'group', 'aria-label': 'Presets' },
+      h('div', { className: 'pick-top' },
+        h('button', { className: 'go', on: { click: () => openGallery() }, title: `${CARD_VERSIONS.length} ready-made cards and your own` }, 'All presets ', key('P')),
+        h('button', { on: { click: shuffle }, title: 'A new card at random' }, 'Shuffle ', key('R')),
+        saveField()),
+      nearVersions().map(versionButton));
+  }
+
+  function gallery() {
+    const list = shownVersions();
+    const groups = [['all', 'All'], ['mine', 'Yours'], ['star', 'Starred'], ...PRESET_GROUPS];
+    return h('div', { className: 'pick' },
+      h('div', { className: 'row pick-head' },
+        h('div', { className: 'seg', role: 'group', 'aria-label': 'Kind' }, groups.map(([id, label]) => pressable(label, presetGroup === id, () => { presetGroup = id; renderActiveTab(); }))),
+        h('button', { className: 'go push', on: { click: () => openGallery(false) } }, 'Done ', key('Esc'))),
+      shuffleBar(),
+      h('div', { className: 'pick-grid', 'data-scroll': `presets-${presetGroup}` }, list.length ? list.map(versionButton)
+        : h('p', { className: 'sub', text: presetGroup === 'mine' ? 'Nothing here yet. Change the card the way you like it, then save it here or beside the card.' : 'Star a preset and it stays here and beside the card.' })),
+      h('div', { className: 'row pick-save' }, saveField()));
+  }
+
+  // --- The choices in the side panel, each shown the way it looks ---
+  function chips(name, heading, paint, { patch = (id) => ({ [name]: id }), values = SETTING_OPTIONS[name], now = settings[name] } = {}) {
+    const label = (values.find(([id]) => id === now) || [])[1];
+    return h('div', {}, h('h3', {}, heading, label && h('b', { text: label })),
+      h('div', { className: 'chips', role: 'group', 'aria-label': heading }, values.map(([id, text]) =>
+        pressable(paint(id, text), now === id, () => { view.spot = null; setCard(patch(id)); }, { title: text, 'aria-label': text }))));
+  }
+
+  // A small picture drawn by the same code as the card, on a sheet of w by h
+  function chipCanvas(w, h2, draw) {
+    const canvas = document.createElement('canvas');
+    canvas.width = 104;
+    canvas.height = 104;
+    const ctx = canvas.getContext('2d');
+    ctx.scale(104 / w, 104 / h2);
+    draw(ctx);
+    return canvas;
+  }
+
+  function nowColors() {
+    if (!isLookLayout(settings.cardLayout)) {
+      const theme = gridTheme(settings);
+      return { bg: theme.bg[0], ink: theme.text, accent: theme.accent };
+    }
+    return ownColors({ ...lookPalette(settings.cardLayout, null) }, settings);
+  }
+
+  function colorChips() {
+    const own = CARD_COLORS.some((name) => name !== 'cardLineColor' && settings[name]);
+    const colorsOf = (values) => stableText(Object.keys(OWN_COLORS).map((name) => values[name]));
+    const now = colorsOf(settings);
+    const usual = lookPalette(settings.cardLayout, null);
+    const swatch = (name, values, colors) => pressable(h('i', { style: { '--a': colors.cardBack, '--b': colors.cardBack2 || colors.cardBack, '--i': colors.cardInk, '--m': colors.cardMark } }, h('b')), colorsOf({ ...OWN_COLORS, ...values }) === now,
+      () => { view.spot = null; setCard({ ...OWN_COLORS, ...values }); }, { title: name, 'aria-label': name });
+    const theme = isLookLayout(settings.cardLayout) ? usual : { bg: resolveCardTheme(settings).bg[0], ink: resolveCardTheme(settings).text, accent: resolveCardTheme(settings).accent };
+    const chosen = CARD_PALETTES.find((p) => colorsOf(p.values) === now);
+    return h('div', {}, h('h3', {}, 'Theme', h('b', { text: chosen ? chosen.name : own ? 'Your own' : settings.lookColors === 'photo' ? 'From the top photo' : 'Usual' })),
+      h('div', { className: 'chips colors', role: 'group', 'aria-label': 'Theme' },
+        swatch('Usual', {}, { cardBack: theme.bg, cardInk: theme.ink, cardMark: theme.accent }),
+        CARD_PALETTES.map((p) => swatch(p.name, p.values, p.values))),
+      isLookLayout(settings.cardLayout) && !own && toggleRow('Take the colors from the top photo', settings.lookColors === 'photo', () => setCard({ lookColors: settings.lookColors === 'photo' ? 'own' : 'photo' })));
+  }
+
+  function fontChips() {
+    for (const id of Object.keys(CARD_FONTS)) loadCardFont(id);
+    return h('div', { className: 'fonts', role: 'group', 'aria-label': 'Lettering' }, SETTING_OPTIONS.cardFont.map(([id, label]) => {
+      const f = CARD_FONTS[id];
+      const style = f ? { 'font-family': f.family === 'system-ui' ? FONT_STACK : `"${f.family}", ${FONT_STACK}`, 'font-weight': f.weight || 400, 'font-style': f.style || 'normal', 'font-size': `${Math.round(19 * f.k)}px` } : {};
+      return pressable(h('span', { text: label, style }), settings.cardFont === id, () => { view.spot = null; setCard({ cardFont: id }); }, { title: label });
+    }));
+  }
+
+  const patternChips = () => {
+    const pal = nowColors();
+    const top = allPictures().find((p) => p.to);
+    return chips('cardPattern', 'Pattern', (id) => {
+      if (id === 'photo' && top) return h('img', { alt: '', src: thumbOf(top.id), style: { filter: 'blur(4px)' } });
+      return chipCanvas(270, 270, (ctx) => {
+        drawBack(ctx, 270, 270, pal, { cardBack2: settings.cardBack2, cardPattern: id, cardPatternPower: 160 }, null);
+        if (id !== 'own') return;
+        ctx.fillStyle = pal.ink;
+        ctx.font = `600 62px ${FONT_STACK}`;
+        ctx.textAlign = 'center';
+        ctx.fillText('Usual', 135, 155);
+      });
+    });
+  };
+
+  const filterChips = () => {
+    const top = allPictures().find((p) => p.to);
+    return chips('cardFilter', 'Color of the photos', (id) => h('span', { className: 'tinted' },
+      h('img', { alt: '', src: top ? thumbOf(top.id) : null, style: { filter: CARD_FILTERS[id] ? CARD_FILTERS[id].css : 'none' } }),
+      CARD_FILTERS[id] && CARD_FILTERS[id].wash && h('i', { style: { background: CARD_FILTERS[id].wash[0] === 'mark' ? nowColors().accent : CARD_FILTERS[id].wash[0], 'mix-blend-mode': CARD_FILTERS[id].wash[1], opacity: CARD_FILTERS[id].wash[2] } })));
+  };
+
+  const cutChips = () => chips('cardCut', 'Shape of the photos', (id) => chipCanvas(100, 100, (ctx) => {
+    ctx.fillStyle = '#d9d9d9';
+    cutPath(ctx, id, { x: 20, y: 12, w: 60, h: 76 });
+    ctx.fill();
+  }));
+
+  const onCard = (draw) => {
+    const pal = nowColors();
+    return (id) => chipCanvas(540, 540, (ctx) => {
+      ctx.fillStyle = pal.bg;
+      ctx.fillRect(0, 0, 540, 540);
+      draw(ctx, id, pal);
+    });
+  };
+  const frameChips = () => chips('cardFrame', 'Frame around the card', onCard((ctx, id, pal) => { ctx.scale(2, 2); drawFrame(ctx, id, 270, 270, pal.accent); }), { patch: (id) => ({ cardFrame: id, cardAccentFrame: 'none' }) });
+  const finishChips = () => chips('cardFinish', 'Finish', (id) => chipCanvas(270, 270, (ctx) => {
+    const g = ctx.createLinearGradient(0, 0, 270, 270);
+    g.addColorStop(0, '#7d6b8f');
+    g.addColorStop(1, '#c98f7a');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 270, 270);
+    drawFinish(ctx, id, 270, 270);
+  }));
+  const scoreChips = () => chips('cardScoreStyle', 'Score as', onCard((ctx, id, pal) => {
+    ctx.fillStyle = mixHex(pal.bg, pal.ink, 0.3);
+    ctx.fillRect(0, 0, 540, 540);
+    if (id === 'own') {
+      ctx.fillStyle = pal.ink;
+      ctx.font = `600 124px ${FONT_STACK}`;
+      ctx.textAlign = 'center';
+      ctx.fillText('Usual', 270, 310);
+    } else drawScoreMark(ctx, id, '9.0', 270, 270, 400, pal.accent);
+  }));
 
   // =========================================================================
   // App only: editing right on the card. Everything on it can be clicked, dragged and changed.

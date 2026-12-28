@@ -2,7 +2,8 @@
 // Keeps a copy of the app so it opens without a connection. Online, the newest version always wins.
 
 const CACHE = 'fit-rater-app-test';
-const FILES = ['./', 'storage.js', 'app.js', 'geist.woff2', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
+const FILES = ['./', 'storage.js', 'app.js', 'geist.woff2', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png',
+  'fonts/abril-fatface.woff2', 'fonts/anton.woff2', 'fonts/bebas-neue.woff2', 'fonts/caveat.woff2', 'fonts/cinzel.woff2', 'fonts/fredoka.woff2', 'fonts/monoton.woff2', 'fonts/pacifico.woff2', 'fonts/playfair-display.woff2', 'fonts/press-start-2p.woff2', 'fonts/righteous.woff2', 'fonts/space-grotesk.woff2', 'fonts/syne.woff2', 'fonts/unbounded.woff2', 'fonts/vt323.woff2'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(FILES)).then(() => self.skipWaiting()));
