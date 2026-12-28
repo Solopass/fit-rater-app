@@ -2973,7 +2973,7 @@
   const STAGE_LOOKS = [-0.15, 0, 0.15]; // Seconds around each moment
   const STAGE_MORE_LOOKS = [-0.7, -0.45, 0.45, 0.7]; // Tried only when all of those are blurry
   const STAGE_BATCH = 4; // Pictures sent to the app at a time
-  const STAGE_AD_MS = 180000;
+  const STAGE_AD_MS = 600000; // Some ads run for minutes until someone skips them
   const STAGING_SHOWN = 48;
   const stageLine = el('div', 'muted');
   const stageSoftness = new Map(); // By session: how soft each moment was, so going on uses the same limit for blur
@@ -2987,7 +2987,7 @@
 
   function stageProgress() {
     const { at, total, kept, ad } = stageRun;
-    if (ad) return 'Waiting for the ad to end';
+    if (ad) return 'Waiting for the ad. Skip it if you can';
     return total ? `Stage: ${at} of ${total}, ${kept.length} kept` : 'Getting ready';
   }
 

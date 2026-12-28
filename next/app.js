@@ -4782,7 +4782,7 @@
   const STAGE_LOOKS = [-0.15, 0, 0.15]; // Seconds around each moment
   const STAGE_MORE_LOOKS = [-0.7, -0.45, 0.45, 0.7]; // Tried only when all of those are blurry
   const STAGE_BATCH = 4; // Pictures sent to the app at a time
-  const STAGE_AD_MS = 180000;
+  const STAGE_AD_MS = 600000; // Some ads run for minutes until someone skips them
   const STAGING_SHOWN = 48;
   const stageLine = el('div', 'muted');
   const stageSoftness = new Map(); // By session: how soft each moment was, so going on uses the same limit for blur
@@ -4796,7 +4796,7 @@
 
   function stageProgress() {
     const { at, total, kept, ad } = stageRun;
-    if (ad) return 'Waiting for the ad to end';
+    if (ad) return 'Waiting for the ad. Skip it if you can';
     return total ? `Stage: ${at} of ${total}, ${kept.length} kept` : 'Getting ready';
   }
 
@@ -16462,8 +16462,8 @@
   function showComing({ sessionId, at, total, done }) {
     if (comingTimer !== null) cancelTimer(comingTimer);
     const ended = done || !(total > 0);
-    // Without news for a while, the YouTube tab was closed. An ad can take a few minutes.
-    comingTimer = ended ? null : trackTimeout(() => showComing({ done: true }), 200000);
+    // Without news for a while, the YouTube tab was closed. While it waits for an ad, news keeps coming.
+    comingTimer = ended ? null : trackTimeout(() => showComing({ done: true }), 60000);
     const was = coming;
     coming = ended ? null : { sessionId, at, total };
     comingEl.textContent = coming ? `Capturing ${at} of ${total}` : '';
