@@ -64,6 +64,7 @@ function straighten(from) {
     sin += x * v - y * u;
     size += x * x + y * y;
   });
+  if (!(size > 0)) return [1, 0, 0, 1, 0, 0];
   const [a, b] = [cos / size, sin / size];
   return [a, b, -b, a, tx - a * fx + b * fy, ty - b * fx - a * fy];
 }
@@ -93,6 +94,7 @@ async function describe(canvas, points) {
 }
 
 self.onmessage = async ({ data: { id, image } }) => {
+  let imageClosed = false;
   try {
     if (!ready) ready = start();
     await ready;
@@ -100,6 +102,7 @@ self.onmessage = async ({ data: { id, image } }) => {
     const canvas = new OffscreenCanvas(width, height);
     canvas.getContext('2d').drawImage(image, 0, 0);
     image.close();
+    imageClosed = true;
     const found = await self.faceapi.detectAllFaces(canvas, new self.faceapi.SsdMobilenetv1Options({ minConfidence: LEAST_SURE, maxResults: 20 }))
       .withFaceLandmarks();
     // Places are shares of the picture
@@ -115,5 +118,7 @@ self.onmessage = async ({ data: { id, image } }) => {
     self.postMessage({ id, faces });
   } catch (err) {
     self.postMessage({ id, error: String((err && err.message) || err) });
+  } finally {
+    if (!imageClosed && image && typeof image.close === 'function') image.close();
   }
 };

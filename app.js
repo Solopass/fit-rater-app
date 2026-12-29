@@ -5,7 +5,7 @@
   // =========================================================================
   // 1. Config & Seed Data (Pure)
   // =========================================================================
-  const SCRIPT_VERSION = '4.2.0'; // Shown in the panel; keep in step with @version
+  const SCRIPT_VERSION = '4.3.0'; // Shown in the panel; keep in step with @version
   const IN_APP = true; // The Fit Rater app is built from this file, with this set to true
   const SCHEMA_VERSION = 1;
   const DB_NAME = 'kpop-fit-rater';
@@ -1394,6 +1394,8 @@
 
   Object.assign(DEFAULT_SETTINGS, {
     guessWho: true, // Look for faces and suggest a member on Sort
+    guessLimit: 'balanced', // 'strict' | 'balanced' | 'more'
+    rememberFaces: false, // Opt-in: keep per-group face descriptions locally across stages
     cardAspect: '4:5',
     cardStory: false, // 9:16, apart from cardAspect because older versions only know two shapes
     cardGroup: false, // The group picture under the title
@@ -1442,7 +1444,8 @@
     } else {
       out.tags = null;
     }
-    for (const key of ['guessWho', 'cardStory', 'cardGroup', 'cardEach', 'showAverage', 'showMvp', 'showScores', 'showRankStrip', 'cardWatermark', 'showVideoUrlOnCard', 'cardCaps', 'showNames']) out[key] = Boolean(out[key]);
+    for (const key of ['guessWho', 'rememberFaces', 'cardStory', 'cardGroup', 'cardEach', 'showAverage', 'showMvp', 'showScores', 'showRankStrip', 'cardWatermark', 'showVideoUrlOnCard', 'cardCaps', 'showNames']) out[key] = Boolean(out[key]);
+    out.guessLimit = ['strict', 'balanced', 'more'].includes(out.guessLimit) ? out.guessLimit : 'balanced';
     out.cardFooter = typeof out.cardFooter === 'string' ? out.cardFooter.slice(0, 80) : '';
     out.cardEraBadge = normalizeEraBadge(out.cardEraBadge);
     out.cardAccentFrame = normalizeAccentFrame(out.cardAccentFrame);
@@ -2620,6 +2623,11 @@
       out.sorted.push({ frameId, time: times.get(frameId) || 0, to: homes.get(frameId) });
       if (theirs.crops[frameId]) out.crops[frameId] = theirs.crops[frameId];
       if (theirs.originals[frameId]) out.originals[frameId] = theirs.originals[frameId];
+      if (theirs.faces && theirs.faces[frameId]) out.faces[frameId] = theirs.faces[frameId];
+      if (theirs.softness && Object.prototype.hasOwnProperty.call(theirs.softness, frameId)) {
+        out.softness = out.softness && typeof out.softness === 'object' ? out.softness : {};
+        out.softness[frameId] = theirs.softness[frameId];
+      }
     }
     out.staging = [...added.filter((id) => !isHome(homes.get(id))).map((frameId) => ({ frameId, time: times.get(frameId) || 0 })), ...staged];
     out.stars = [...new Set([...out.stars, ...theirs.stars.filter((id) => added.includes(id))])];
@@ -2985,6 +2993,18 @@
     return new Set(list.filter((p) => sharpness[p.id] > 0 && sharpness[p.id] < best.get(p.burst) * 0.4).map((p) => p.id));
   }
 
+  // Same-burst blur detection using scale-free softness (0 crisp .. 1 blurry).
+  // A picture on its own is never marked.
+  function softnessBlurryPictures(list, softness, gap = 0.12) {
+    const best = new Map();
+    for (const p of list) {
+      const v = softness[p.id];
+      if (!Number.isFinite(v)) continue;
+      best.set(p.burst, Math.min(best.has(p.burst) ? best.get(p.burst) : Infinity, v));
+    }
+    return new Set(list.filter((p) => Number.isFinite(softness[p.id]) && softness[p.id] > best.get(p.burst) + gap).map((p) => p.id));
+  }
+
   // Variance of the Laplacian: high for crisp edges, low for motion blur
   function sharpnessOf(rgba, width, height) {
     const grey = new Float32Array(width * height);
@@ -3032,6 +3052,8 @@
   // =========================================================================
   // Measured on two real stages, sorting picture by picture: 9 of 10 guesses right, a guess for 4 of 10 pictures
   const FACE_LIMIT = 0.55; // A face further than this from a member's faces is never called theirs
+  const FACE_LIMITS = { strict: 0.5, balanced: 0.55, more: 0.6 };
+  const faceLimitFor = (mode) => FACE_LIMITS[mode] ?? FACE_LIMIT;
   const FACE_LEAD = 0.05; // How much closer the best member must be than the next one
   const GROUP_FACES = 4; // This many faces in a wide shot is a group picture. With two known members, one less.
   const GROUP_FACE_SIZE = 0.2; // In a wide shot, no face is taller than this. In closer ones, the others are often dancers.
@@ -3057,12 +3079,12 @@
   }
 
   // Dancers stand close to a member in many shots, so three faces are only a group when two of them are members
-  function looksLikeGroup(faces, examples) {
+  function looksLikeGroup(faces, examples, limit = FACE_LIMIT) {
     const tallest = Math.max(...faces.map((f) => f.h));
     const near = faces.filter((f) => f.h > tallest * 0.5);
     if (tallest > GROUP_FACE_SIZE || near.length < GROUP_FACES - 1) return false;
     if (near.length >= GROUP_FACES) return true;
-    return new Set(near.map((f) => whoIs(f, examples)).filter(Boolean).map((x) => x.to)).size > 1;
+    return new Set(near.map((f) => whoIs(f, examples, limit)).filter(Boolean).map((x) => x.to)).size > 1;
   }
 
   // Now and then one face is found twice. The bigger find stays.
@@ -3071,16 +3093,28 @@
   }
 
   // The member a face is closest to, or null when nobody is close enough or two are about as close
-  function whoIs(face, examples) {
+  function whoIs(face, examples, limit = FACE_LIMIT) {
     const [first, second] = examples.map(([to, known]) => ({ to, gap: gapToExamples(face, known) })).sort((a, b) => a.gap - b.gap);
-    if (!first || first.gap > FACE_LIMIT || (second && second.gap - first.gap < FACE_LEAD)) return null;
+    if (!first || first.gap > limit || (second && second.gap - first.gap < FACE_LEAD)) return null;
     return first;
   }
 
-  // The faces of every member, from the pictures already sorted to them. Pictures with one face count first,
-  // and in the others it is the face closest to those.
-  function memberExamples(list, looks) {
+  // The faces of every member, from the pictures already sorted to them (plus any saved cross-stage bank).
+  // Pictures with one face count first, and in the others it is the face closest to those.
+  const MAX_SAVED_FACES = 12;
+  const SAME_FACE_GAP = 0.04;
+
+  const isFaceDescriptor = (d) => Array.isArray(d) && d.length === 128 && d.every((n) => typeof n === 'number' && Number.isFinite(n));
+
+  function memberExamples(list, looks, bank = {}) {
     const out = new Map();
+    if (bank && typeof bank === 'object') {
+      for (const [to, saved] of Object.entries(bank)) {
+        if (!to || isPile(to) || !Array.isArray(saved) || !saved.length) continue;
+        const clean = saved.filter(isFaceDescriptor);
+        if (clean.length) out.set(to, clean);
+      }
+    }
     const mixed = [];
     for (const p of list) {
       const faces = looks.get(p.id);
@@ -3092,6 +3126,29 @@
     return out;
   }
 
+  // Merges single-face examples from the current stage into a per-group bank, skipping near-duplicates.
+  function mergeFaceBank(bank, list, looks, max = MAX_SAVED_FACES) {
+    const next = {};
+    if (bank && typeof bank === 'object') {
+      for (const [to, saved] of Object.entries(bank)) {
+        if (!to || isPile(to) || !Array.isArray(saved)) continue;
+        const clean = saved.filter(isFaceDescriptor).slice(-max);
+        if (clean.length) next[to] = clean;
+      }
+    }
+    const current = memberExamples(list, looks, {});
+    for (const [to, descriptors] of current) {
+      const listFor = next[to] ? [...next[to]] : [];
+      for (const d of descriptors) {
+        if (!isFaceDescriptor(d)) continue;
+        if (listFor.some((old) => faceGap(old, d) < SAME_FACE_GAP)) continue;
+        listFor.push(d);
+      }
+      if (listFor.length) next[to] = listFor.slice(-max);
+    }
+    return next;
+  }
+
   function ownFace(faces, examples = []) {
     const sized = bySize(faces);
     if (!examples.length) return sized[0];
@@ -3101,15 +3158,15 @@
   // Guesses a place for every unsorted picture it is sure enough about: Map of id to { to, gap }.
   // `refused` holds `picture member` pairs that were already turned down.
   // Pictures of one burst nearly always show the same person, so they help each other.
-  function guessPlaces(list, looks, refused = new Set()) {
-    const examples = memberExamples(list, looks);
+  function guessPlaces(list, looks, refused = new Set(), limit = FACE_LIMIT, bank = {}) {
+    const examples = memberExamples(list, looks, bank);
     const guesses = new Map();
     const bursts = new Map();
     for (const p of list) {
       const faces = looks.get(p.id);
       if (p.to || !faces || !faces.length) continue;
       const isNot = (to) => refused.has(`${p.id} ${to}`);
-      if (looksLikeGroup(faces, [...examples]) && !isNot(GROUP_PILE)) {
+      if (looksLikeGroup(faces, [...examples], limit) && !isNot(GROUP_PILE)) {
         guesses.set(p.id, { to: GROUP_PILE, gap: 0 });
         continue;
       }
@@ -3117,7 +3174,7 @@
       // a bigger face that nobody knows yet.
       const known = [...examples].filter(([to]) => !isNot(to));
       const front = inFront(faces);
-      const found = front.map((face) => ({ face, who: whoIs(face, known) })).filter((x) => x.who);
+      const found = front.map((face) => ({ face, who: whoIs(face, known, limit) })).filter((x) => x.who);
       const main = found.filter((x) => x.face.h > front[0].h * 0.9);
       if (!main.length || found.some((x) => x.who.to !== main[0].who.to)) continue;
       const guess = main.map((x) => x.who).sort((a, b) => a.gap - b.gap)[0];
@@ -3588,7 +3645,7 @@
   // Own ready-made cards and stars, whatever was stored. The first time, the saved versions come along.
   function tidyPresets(out) {
     const from = Array.isArray(out.cardPresets) ? out.cardPresets
-      : (Array.isArray(out.setups) ? out.setups : []).map((x, i) => ({ id: `mine-${i}`, name: x.name, values: x.values }));
+      : (Array.isArray(out.setups) ? out.setups : []).filter(plainObject).map((x, i) => ({ id: `mine-${i}`, name: x.name, values: x.values }));
     const seen = new Set();
     out.cardPresets = from.filter((x) => plainObject(x) && plainObject(x.values) && typeof x.name === 'string' && x.name.trim()).map((x, i) => {
       let id = typeof x.id === 'string' && x.id ? x.id : `mine-${i}`;
@@ -5083,6 +5140,7 @@
         if (performance.now() < until) port2.postMessage(0);
         else {
           port1.close();
+          port2.close();
           resolve();
         }
       };
@@ -5333,8 +5391,8 @@
   // Lets the app show that more pictures are on their way
   function tellAppProgress(done) {
     if (!settings.stageSend || !appIsOpen()) return;
-    const { sessionId, at, total } = stageRun;
-    appWindow.postMessage({ type: 'kfr-progress', sessionId, at, total, done }, APP_ORIGIN);
+    const { sessionId, at, total, kept, blurry } = stageRun;
+    appWindow.postMessage({ type: 'kfr-progress', sessionId, at, total, kept: kept.length, blurry, done }, APP_ORIGIN);
   }
 
   function stageButton(className, label) {
@@ -5467,6 +5525,7 @@
         await waitOutAd(run);
         if (!going()) break;
         video = getVideoElement();
+        if (!video) throw new Error('the video stopped loading.');
         if (!video.paused) video.pause();
         const shot = await sharpestAround(run, video, moments[i]);
         if (shot === 'ad') {
@@ -10064,6 +10123,8 @@
     measuring = true;
     const forStage = session.videoId;
     const known = session.sharpness || {};
+    const knownSoft = session.softness || {};
+    const softness = { ...knownSoft };
     const queue = allPictures().map((p) => p.id);
     const canvas = document.createElement('canvas');
     canvas.width = 240;
@@ -10071,30 +10132,39 @@
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     try {
       for (const id of queue) {
-        if (id in sharpness) continue;
-        if (Number.isFinite(known[id])) {
-          sharpness[id] = known[id];
-          continue;
-        }
+        if (Number.isFinite(known[id]) && !(id in sharpness)) sharpness[id] = known[id];
+        if ((id in sharpness) && (Number.isFinite(softness[id]) || softness[id] === null || typeof softnessOf !== 'function')) continue;
         const picture = stagePictures.get(id);
         if (!picture || !picture.blob) continue;
         const image = await createImageBitmap(picture.blob).catch(() => null);
         if (!session || session.videoId !== forStage) return;
-        sharpness[id] = 0;
+        if (!(id in sharpness)) sharpness[id] = 0;
+        if (typeof softnessOf === 'function' && !(id in softness)) softness[id] = null;
         if (!image) continue;
         ctx.drawImage(image, image.width / 4, 0, image.width / 2, image.height, 0, 0, canvas.width, canvas.height);
         image.close();
-        sharpness[id] = Math.round(sharpnessOf(ctx.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height));
+        const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+        sharpness[id] = Math.round(sharpnessOf(pixels, canvas.width, canvas.height));
+        if (typeof softnessOf === 'function') {
+          const sVal = softnessOf(pixels, canvas.width, canvas.height);
+          softness[id] = Number.isFinite(sVal) ? Math.round(sVal * 1000) / 1000 : null;
+        }
       }
     } finally {
       measuring = false;
     }
     if (!session || session.videoId !== forStage) return;
     session.sharpness = { ...sharpness }; // Goes along with the next save
+    if (Object.keys(softness).length) session.softness = { ...softness };
     const before = [...blurry].sort().join();
-    blurry = blurryPictures(allPictures(), sharpness);
+    const list = allPictures();
+    const softBlurry = softnessBlurryPictures(list, softness);
+    const sharpBlurry = blurryPictures(list, sharpness);
+    const softCountByBurst = new Map();
+    for (const p of list) if (Number.isFinite(softness[p.id])) softCountByBurst.set(p.burst, (softCountByBurst.get(p.burst) || 0) + 1);
+    blurry = new Set(list.filter((p) => ((softCountByBurst.get(p.burst) || 0) >= 2 ? softBlurry : sharpBlurry).has(p.id)).map((p) => p.id));
     if ([...blurry].sort().join() !== before && isStageScreen(activeTab) && !isTypingInDrawer() && !dragging) renderActiveTab();
-    if (session && allPictures().some((p) => !(p.id in sharpness) && (stagePictures.get(p.id) || {}).blob)) measureSharpness();
+    if (session && allPictures().some((p) => (!(p.id in sharpness) || (typeof softnessOf === 'function' && !(p.id in softness))) && (stagePictures.get(p.id) || {}).blob)) measureSharpness();
   }
 
   // Decoded pictures are kept a while, so the next one shows without a blank moment
@@ -10566,6 +10636,7 @@
     };
     if ((event.ctrlKey || event.metaKey) && code === 'KeyK') return done(openFind);
     if (typing) {
+      if (code === 'Escape' && target.dataset.focus === 'preset-search' && target.value) return; // It clears itself first
       const word = activeTab === 'card' && /^word-/.test(target.dataset.focus || '');
       if (word && (code === 'Escape' || (code === 'Enter' && target.tagName === 'INPUT'))) done(dropPick);
       else if (code === 'Escape' || (code === 'Enter' && target.dataset.focus === 'note')) done(() => target.blur());
@@ -10636,6 +10707,324 @@
   let findingFaces = false;
   let facesFailed = false;
   let refused = new Set(); // `picture member` pairs you said no to
+  let stageFaceBank = {}; // Normalized member name -> saved 128-d face descriptors for the current group
+  let stageFaceBankFor = '';
+  let loadingFaceBankFor = '';
+  let bankEpoch = 0;
+  let bankSaveTimer = null;
+  let forgottenHere = new Set(); // `group member` or `group` whose faces you erased, so the open stage doesn't save them again
+
+  // Separate local-only IndexedDB database so cross-stage face memory never bumps the main DB schema
+  const FACE_DB_NAME = 'kpop-fit-rater-faces';
+  const FACE_STORE = 'groups';
+  const FaceBank = {
+    open() {
+      return new Promise((resolve, reject) => {
+        const req = indexedDB.open(FACE_DB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(FACE_STORE)) db.createObjectStore(FACE_STORE, { keyPath: 'groupId' });
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error || new Error('Could not open face memory'));
+      });
+    },
+    async load(groupId) {
+      if (!groupId || typeof indexedDB === 'undefined') return {};
+      const db = await this.open();
+      try {
+        return await new Promise((resolve) => {
+          const req = db.transaction(FACE_STORE, 'readonly').objectStore(FACE_STORE).get(groupId);
+          req.onsuccess = () => resolve((req.result && req.result.members) || {});
+          req.onerror = () => resolve({});
+        });
+      } finally {
+        db.close();
+      }
+    },
+    async save(groupId, members) {
+      if (!groupId || typeof indexedDB === 'undefined') return;
+      const db = await this.open();
+      try {
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(FACE_STORE, 'readwrite');
+          tx.objectStore(FACE_STORE).put({ groupId, members, updatedAt: Date.now() });
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error || new Error('Could not save face memory'));
+        });
+      } finally {
+        db.close();
+      }
+    },
+    async listAll() {
+      if (typeof indexedDB === 'undefined') return [];
+      const db = await this.open();
+      try {
+        return await new Promise((resolve) => {
+          const req = db.transaction(FACE_STORE, 'readonly').objectStore(FACE_STORE).getAll();
+          req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+          req.onerror = () => resolve([]);
+        });
+      } finally {
+        db.close();
+      }
+    },
+    async remove(groupId) {
+      if (!groupId || typeof indexedDB === 'undefined') return;
+      const db = await this.open();
+      try {
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(FACE_STORE, 'readwrite');
+          tx.objectStore(FACE_STORE).delete(groupId);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error || new Error('Could not remove saved faces'));
+        });
+      } finally {
+        db.close();
+      }
+    },
+    async clear() {
+      if (typeof indexedDB === 'undefined') return;
+      const db = await this.open();
+      try {
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(FACE_STORE, 'readwrite');
+          tx.objectStore(FACE_STORE).clear();
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error || new Error('Could not clear face memory'));
+        });
+      } finally {
+        db.close();
+      }
+    },
+  };
+
+  let faceScanProgress = null; // { done, total } while findFaces is actively scanning
+  const faceScanStatus = () => (findingFaces && faceScanProgress && faceScanProgress.total > 0 ? faceScanProgress : null);
+
+  function sessionBankForGuessing() {
+    if (!settings.rememberFaces || !session || !stageFaceBankFor || stageFaceBankFor !== session.groupId) return {};
+    const group = Array.isArray(rosters) ? rosters.find((r) => r.id === session.groupId) : null;
+    const out = {};
+    for (const id of memberIds()) {
+      const name = placeName(id);
+      const keys = [nameKey(name)];
+      const member = keys[0] && group && Array.isArray(group.members)
+        ? group.members.find((m) => nameKey(m.name) === keys[0] || (Array.isArray(m.aliases) && m.aliases.some((a) => nameKey(a) === keys[0])))
+        : null;
+      if (member) {
+        keys.push(nameKey(member.name));
+        if (Array.isArray(member.aliases)) for (const a of member.aliases) keys.push(nameKey(a));
+      }
+      const seen = new Set();
+      const combined = [];
+      for (const k of keys) {
+        if (!k || seen.has(k) || !Array.isArray(stageFaceBank[k])) continue;
+        seen.add(k);
+        for (const d of stageFaceBank[k]) combined.push(d);
+      }
+      if (combined.length) out[id] = combined.slice(-MAX_SAVED_FACES);
+    }
+    return out;
+  }
+
+  function scheduleSaveFaceBank(list) {
+    if (!settings.rememberFaces || !session || !session.groupId || !looks.size) return;
+    const groupId = session.groupId;
+    if (stageFaceBankFor !== groupId) {
+      ensureFaceBank().then(() => {
+        if (session && session.groupId === groupId && stageFaceBankFor === groupId) showGuesses();
+      });
+      return;
+    }
+    if (forgottenHere.has('*') || forgottenHere.has(groupId)) return;
+    const byName = {};
+    const idToName = {};
+    for (const id of memberIds()) {
+      const k = nameKey(placeName(id));
+      if (k && !forgottenHere.has(`${groupId} ${k}`)) idToName[id] = k;
+    }
+    const mergedById = mergeFaceBank(sessionBankForGuessing(), list, looks);
+    let hasAny = false;
+    for (const [id, desc] of Object.entries(mergedById)) {
+      const k = idToName[id];
+      if (!k || !desc.length) continue;
+      byName[k] = desc;
+      hasAny = true;
+    }
+    if (!hasAny) return;
+    stageFaceBank = { ...stageFaceBank, ...byName };
+    const snapshot = { ...stageFaceBank };
+    if (bankSaveTimer !== null) cancelTimer(bankSaveTimer);
+    bankSaveTimer = trackTimeout(() => {
+      bankSaveTimer = null;
+      FaceBank.save(groupId, snapshot).catch(() => {});
+    }, 600);
+  }
+
+  async function ensureFaceBank() {
+    if (!settings.rememberFaces || !session || !session.groupId) return;
+    const groupId = session.groupId;
+    if (stageFaceBankFor === groupId || loadingFaceBankFor === groupId) return;
+    const epoch = bankEpoch;
+    loadingFaceBankFor = groupId;
+    try {
+      const loaded = await FaceBank.load(groupId).catch(() => ({}));
+      if (epoch === bankEpoch && session && session.groupId === groupId) {
+        stageFaceBank = loaded || {};
+        stageFaceBankFor = groupId;
+        guessedFor = '';
+      }
+    } finally {
+      if (loadingFaceBankFor === groupId) loadingFaceBankFor = '';
+    }
+  }
+
+  async function forgetGroupFaces(groupId) {
+    if (!groupId) return;
+    bankEpoch++;
+    forgottenHere.add(groupId);
+    if (stageFaceBankFor === groupId) {
+      if (bankSaveTimer !== null) {
+        cancelTimer(bankSaveTimer);
+        bankSaveTimer = null;
+      }
+      stageFaceBank = {};
+      stageFaceBankFor = '';
+      guessedFor = '';
+    }
+    await FaceBank.remove(groupId);
+  }
+
+  async function forgetMemberFaces(groupId, memberKey) {
+    if (!groupId || !memberKey) return;
+    bankEpoch++;
+    forgottenHere.add(`${groupId} ${memberKey}`);
+    if (stageFaceBankFor === groupId && bankSaveTimer !== null) {
+      cancelTimer(bankSaveTimer);
+      bankSaveTimer = null;
+    }
+    const existing = await FaceBank.load(groupId).catch(() => ({}));
+    const next = { ...existing };
+    delete next[memberKey];
+    const remaining = Object.values(next).reduce((sum, list) => sum + (Array.isArray(list) ? list.length : 0), 0);
+    if (remaining > 0) await FaceBank.save(groupId, next);
+    else await FaceBank.remove(groupId);
+    if (stageFaceBankFor === groupId) {
+      stageFaceBank = remaining > 0 ? next : {};
+      if (remaining === 0) stageFaceBankFor = '';
+      guessedFor = '';
+    }
+  }
+
+  async function mergeMemberFaces(groupId, fromKey, toKey) {
+    if (!groupId || !fromKey || !toKey || fromKey === toKey) return 0;
+    bankEpoch++;
+    forgottenHere.add(`${groupId} ${fromKey}`);
+    if (stageFaceBankFor === groupId && bankSaveTimer !== null) {
+      cancelTimer(bankSaveTimer);
+      bankSaveTimer = null;
+    }
+    const existing = await FaceBank.load(groupId).catch(() => ({}));
+    const fromList = Array.isArray(existing[fromKey]) ? existing[fromKey] : [];
+    if (!fromList.length) return 0;
+    const isDescriptor = (d) => Array.isArray(d) && d.length === 128 && d.every((n) => typeof n === 'number' && Number.isFinite(n));
+    const current = Array.isArray(existing[toKey]) ? existing[toKey].filter(isDescriptor) : [];
+    let added = 0;
+    for (const d of fromList.filter(isDescriptor)) {
+      if (current.some((old) => faceGap(old, d) < SAME_FACE_GAP)) continue;
+      current.push(d);
+      added++;
+    }
+    const next = { ...existing };
+    delete next[fromKey];
+    if (current.length) next[toKey] = current.slice(-MAX_SAVED_FACES);
+    await FaceBank.save(groupId, next);
+    if (stageFaceBankFor === groupId) {
+      stageFaceBank = next;
+      guessedFor = '';
+    }
+    return added;
+  }
+
+  async function exportFaceBank() {
+    const rows = await FaceBank.listAll();
+    const groups = {};
+    for (const row of rows) {
+      if (!row || !row.groupId || !plainObject(row.members)) continue;
+      const count = Object.values(row.members).reduce((sum, list) => sum + (Array.isArray(list) ? list.length : 0), 0);
+      if (count > 0) groups[row.groupId] = row.members;
+    }
+    if (!Object.keys(groups).length) {
+      logStatus('No saved faces to export yet.', 'info');
+      return;
+    }
+    const blob = new Blob([JSON.stringify({ version: 1, groups }, null, 2)], { type: 'application/json' });
+    const url = makeObjectUrl(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'fit-rater-faces.json';
+    a.click();
+    trackTimeout(() => revokeObjectUrl(url), 1000);
+    logStatus(`Exported saved faces for ${plural(Object.keys(groups).length, 'group')}.`, 'ok');
+  }
+
+  async function importFaceBank(file) {
+    const parsed = JSON.parse(await file.text());
+    const groups = plainObject(parsed && parsed.groups) ? parsed.groups : null;
+    if (!groups) throw new Error('Expected a saved faces JSON file.');
+    const isDescriptor = (d) => Array.isArray(d) && d.length === 128 && d.every((n) => typeof n === 'number' && Number.isFinite(n));
+    let importedGroups = 0;
+    for (const [groupId, members] of Object.entries(groups)) {
+      if (!groupId || !plainObject(members)) continue;
+      const existing = await FaceBank.load(groupId).catch(() => ({}));
+      const merged = { ...existing };
+      let changed = false;
+      for (const [memberKey, list] of Object.entries(members)) {
+        if (!memberKey || !Array.isArray(list)) continue;
+        const clean = list.filter(isDescriptor);
+        if (!clean.length) continue;
+        const current = Array.isArray(merged[memberKey]) ? [...merged[memberKey]] : [];
+        let addedHere = 0;
+        for (const d of clean) {
+          if (current.some((old) => faceGap(old, d) < SAME_FACE_GAP)) continue;
+          current.push(d);
+          addedHere++;
+        }
+        if (addedHere > 0) {
+          merged[memberKey] = current.slice(-MAX_SAVED_FACES);
+          changed = true;
+        }
+      }
+      if (changed) {
+        bankEpoch++;
+        if (stageFaceBankFor === groupId && bankSaveTimer !== null) {
+          cancelTimer(bankSaveTimer);
+          bankSaveTimer = null;
+        }
+        await FaceBank.save(groupId, merged);
+        if (stageFaceBankFor === groupId) {
+          stageFaceBank = merged;
+          guessedFor = '';
+        }
+        importedGroups++;
+      }
+    }
+    return importedGroups;
+  }
+
+  async function clearSavedFaces() {
+    bankEpoch++;
+    forgottenHere.add('*');
+    if (bankSaveTimer !== null) {
+      cancelTimer(bankSaveTimer);
+      bankSaveTimer = null;
+    }
+    stageFaceBank = {};
+    stageFaceBankFor = '';
+    guessedFor = '';
+    await FaceBank.clear();
+  }
 
   // Looking for faces keeps the graphics card busy, so away from Sort it waits until your hands are still
   const FACE_PAUSE = 2500;
@@ -10651,6 +11040,13 @@
     guesses = new Map();
     guessedFor = '';
     refused = new Set();
+    forgottenHere = new Set();
+    stageFaceBank = {};
+    stageFaceBankFor = '';
+    if (bankSaveTimer !== null) {
+      cancelTimer(bankSaveTimer);
+      bankSaveTimer = null;
+    }
   }
 
   function askFaceWorker(id, image) {
@@ -10684,38 +11080,51 @@
     const forStage = session.videoId;
     const isSame = () => session && session.videoId === forStage && settings.guessWho;
     findingFaces = true;
+    faceScanProgress = null;
     let drawnAt = Date.now();
     try {
+      await ensureFaceBank();
+      if (!isSame()) return;
+      let done = 0;
+      let total = picturesToLookAt().length;
+      if (total > 0) faceScanProgress = { done, total };
       for (let next = picturesToLookAt(); next.length; next = isSame() ? picturesToLookAt() : []) {
+        total = Math.max(total, done + next.length);
+        faceScanProgress = { done, total };
         const [id] = next;
         await waitForStillHands();
         if (!isSame()) break;
-        const image = await createImageBitmap(stagePictures.get(id).blob).catch(() => null);
+        const entry = stagePictures.get(id);
+        const image = entry && entry.blob ? await createImageBitmap(entry.blob).catch(() => null) : null;
         const faces = image ? await askFaceWorker(id, image) : [];
         if (!isSame()) break;
         looks.set(id, onePerFace(faces));
+        done++;
+        faceScanProgress = { done, total };
         // A quick look at the one on screen, the rest a few at a time
         if (id === view.at || Date.now() - drawnAt > 1500) {
           drawnAt = Date.now();
-          showGuesses();
+          showGuesses(true);
         }
       }
     } catch (err) {
       facesFailed = true;
       logStatus(`Guessing members doesn't work here: ${err.message}. Sorting works as before.`, 'warn');
     } finally {
+      faceScanProgress = null;
       findingFaces = false;
       if (facesFailed) stopFaceWorker();
     }
     if (session && session.videoId !== forStage) findFaces();
     else {
       stopFaceWorker(); // It holds a lot of memory
-      if (session) showGuesses();
+      if (session) showGuesses(true);
     }
   }
 
-  function showGuesses() {
-    if (!refreshGuesses() || !isStageScreen(activeTab) || isTypingInDrawer() || dragging) return;
+  function showGuesses(forceSort = false) {
+    const changed = refreshGuesses();
+    if ((!changed && !(forceSort && activeTab === 'sort')) || !isStageScreen(activeTab) || isTypingInDrawer() || dragging) return;
     // A redraw while someone picks pictures or edits the card would get in the way
     if (activeTab === 'sort' ? !view.zoom && !(view.grid && view.picked.size) : activeTab === 'card' && !view.spot) renderActiveTab();
   }
@@ -10724,15 +11133,34 @@
   function refreshGuesses() {
     if (!session || !settings.guessWho || (!looks.size && !guesses.size)) return false;
     const list = allPictures();
-    const now = `${session.videoId} ${looks.size} ${refused.size} ${list.map((p) => `${p.id}:${p.to}`).join()}`;
+    const bank = sessionBankForGuessing();
+    const bankCount = Object.values(bank).reduce((sum, items) => sum + items.length, 0);
+    const now = `${session.videoId} ${settings.guessLimit} ${Boolean(settings.rememberFaces)} ${bankCount} ${looks.size} ${refused.size} ${list.map((p) => `${p.id}:${p.to}`).join()}`;
     if (now === guessedFor) return false;
     guessedFor = now;
-    guesses = guessPlaces(list, looks, refused);
+    guesses = guessPlaces(list, looks, refused, faceLimitFor(settings.guessLimit), bank);
     session.faces = { ...session.faces, ...facePlaces(list, looks) }; // Goes along with the next save
+    scheduleSaveFaceBank(list);
     return true;
   }
 
   const guessFor = (id) => (settings.guessWho && guesses.get(id) ? guesses.get(id).to : '');
+
+  function guessHint(id) {
+    if (!settings.guessWho || !id) return '';
+    const pic = allPictures().find((p) => p.id === id);
+    if (pic && pic.to) return '';
+    const g = guesses.get(id);
+    if (g) {
+      if (g.to === GROUP_PILE) return 'Guess: Group (wide shot)';
+      const how = g.gap < 0.42 ? 'strong match' : 'possible match';
+      return `Guess: ${placeName(g.to)} (${how})`;
+    }
+    if (!looks.has(id)) return '';
+    const faces = looks.get(id) || [];
+    if (!faces.length) return 'No face found';
+    return faces.length > 1 ? `${faces.length} faces · no clear match` : 'No clear match';
+  }
 
   function acceptGuess() {
     const to = guessFor(view.at);
@@ -12605,7 +13033,12 @@
       configurable: true,
       get: () => fontSetter.get.call(ctx),
       set(value) {
-        const px = Number((/([\d.]+)px/.exec(value) || [])[1]) * size;
+        const match = /([\d.]+)px/.exec(value);
+        if (!match) {
+          fontSetter.set.call(ctx, value);
+          return;
+        }
+        const px = Number(match[1]) * size;
         const strong = /KFR|\b[6789]00\b/.test(value);
         fontSetter.set.call(ctx, id && strong ? cardFontAt(id, px) : value.replace(/[\d.]+px/, `${px}px`));
       },
@@ -12889,7 +13322,10 @@
     if (!cardBack && !cardInk && !cardMark) return resolveCardTheme(settings);
     const from = cardBack || cardMark ? { cardTheme: 'custom', customThemeBg: cardBack || resolveCardTheme(settings).bg[0], customThemeAccent: cardMark || resolveCardTheme(settings).accent } : settings;
     const theme = { ...resolveCardTheme(from) };
-    if (cardBack2) theme.bg = [cardBack, mixHex(cardBack, cardBack2, 0.5), cardBack2];
+    if (cardBack2) {
+      const bg0 = cardBack || theme.bg[0];
+      theme.bg = [bg0, mixHex(bg0, cardBack2, 0.5), cardBack2];
+    }
     if (cardInk) theme.text = theme.sub = theme.mvp = cardInk;
     return theme;
   }
@@ -13133,7 +13569,7 @@
     card.tiles(({ member }, i, t) => {
       if (i) return;
       card.photo(member, t);
-      const tint = settings.cardBack || '#000000';
+      const tint = normalizeHexColor(settings.cardBack, '#000000');
       // Dark letters need much more of the light color behind them than the other way round
       const strong = hexLuminance(normalizeHexColor(pal.ink, '#ffffff')) < 0.3;
       const fade = (y0, y1, stops) => {
@@ -13414,7 +13850,7 @@
     ctx.fillStyle = '#101010';
     ctx.part('details', ['show', 'date', 'average', 'caption', 'handle'], () => ctx.fillText(right, width - 25, height - bar / 2 + 7));
     ctx.textAlign = 'left';
-    const w = Math.min(420, width - rightW - 200);
+    const w = Math.max(0, Math.min(420, width - rightW - 200));
     raised(140, height - bar + 9, w, bar - 18, mixHex(light, '#ffffff', 0.35), true);
     ctx.fillStyle = '#101010';
     ctx.part('title', ['group', 'title'], () => fitText(ctx, [card.group, card.title === card.group ? '' : card.title].filter(Boolean).join(' '), 154, height - bar / 2 + 8, w - 28, 23, strong, 12));
@@ -13742,6 +14178,8 @@
     const blurryLeft = list.filter((p) => !p.to && blurry.has(p.id)).length;
     const people = memberIds();
     const toCheck = guessGroups().reduce((sum, [, ids]) => sum + ids.length, 0);
+    const scan = settings.guessWho ? faceScanStatus() : null;
+    const hint = settings.guessWho && !view.grid && !view.done && !scan ? guessHint(view.at) : '';
     return h('div', { className: `dock ${people.length > 7 ? 'many' : ''}`, 'data-scroll': 'dock' },
       people.map((id, i) => placeButton(id, MEMBER_KEYS[i], placeName(id))),
       h('button', { className: 'flat add', text: people.length ? '+ Member' : 'Add members', on: { click: () => goTo('stage') } }),
@@ -13750,6 +14188,8 @@
       placeButton(SKIP_PILE, 'X', 'Skip'),
       h('hr'),
       toCheck > 1 && !view.checking && h('button', { className: 'go check', title: 'See all guesses together, one member at a time', on: { click: () => checkGuesses() } }, `Check ${toCheck} guesses `, key('C')),
+      scan && h('div', { className: 'sub', text: `Checking faces: ${scan.done}/${scan.total}` }),
+      hint && h('div', { className: 'sub', text: hint }),
       toggleRow('Guess members', settings.guessWho, () => { patchSettings({ guessWho: !settings.guessWho }); renderActiveTab(); findFaces(); }, { title: 'After you sort a few pictures, the app suggests a member for the rest. Your pictures stay on this computer. The first time it downloads about 40 MB.' }),
       toggleRow('Whole bursts', view.burst, () => { view.burst = !view.burst; renderActiveTab(); }, { title: 'A key sorts every shot of the burst (B)' }),
       blurryLeft > 0 && h('button', { className: 'flat', text: `Skip ${blurryLeft} blurry`, title: 'Skips the shots that are much softer than the best one of their burst. They are kept.', on: { click: skipBlurry } }),
@@ -14355,6 +14795,33 @@
     renderActiveTab();
   }
 
+  function faceCropsToReset() {
+    if (!session || !session.faces) return [];
+    const moved = (crop) => crop && !sameValue(normalizeCrop(crop), normalizeCrop(null));
+    const ids = new Set();
+    if (session.crops) {
+      for (const [id, crop] of Object.entries(session.crops)) {
+        if (moved(crop) && session.faces[id] && session.faces[id].length) ids.add(id);
+      }
+    }
+    if (session.members) {
+      for (const m of Object.values(session.members)) {
+        if (m && m.frameId && moved(m.crop) && session.faces[m.frameId] && session.faces[m.frameId].length) ids.add(m.frameId);
+      }
+    }
+    return [...ids];
+  }
+
+  function centerAllFaces() {
+    const ids = faceCropsToReset();
+    if (!ids.length) return;
+    edit('center all faces', (s) => {
+      for (const id of ids) setPictureCrop(s, id, null);
+    });
+    showDrawerToast(`Centered ${plural(ids.length, 'face crop')}`, 'info');
+    renderActiveTab();
+  }
+
   const cardFolds = new Set(['colors']); // Open sections of the side panel
 
   // `make` builds what is inside, only when it is open
@@ -14507,6 +14974,7 @@
       fold('more', 'More', () => [h('button', { text: 'Copy as text', on: { click: copyCardText } }), h('button', { text: 'Save scores and links (JSON)', on: { click: saveStageData } }), renderFolderRow(token)]),
       h('div', { className: 'finals' },
         h('span', { className: 'sub size-note' }),
+        faceCropsToReset().length > 0 && h('button', { className: 'flat', text: 'Center faces', title: 'Reset manual crops to detected face centers for this stage', on: { click: centerAllFaces } }),
         h('button', { className: 'go', on: { click: copyCard } }, 'Copy picture ', key('Enter')),
         h('button', { on: { click: saveCard } }, 'Save PNG ', key('S'))));
 
@@ -14640,6 +15108,7 @@
   // =========================================================================
   const locks = new Set(); // What Shuffle leaves alone
   let presetGroup = 'all';
+  let presetQuery = '';
   tidyPresets(settings); // In a new browser there are no stored settings to tidy yet
 
   const ownVersions = () => settings.cardPresets.map((x) => ({ ...x, own: true }));
@@ -14718,8 +15187,9 @@
   }
 
   function updatePreset(id) {
-    const now = cardNow();
     const old = settings.cardPresets.find((x) => x.id === id);
+    if (!old) return;
+    const now = cardNow();
     setPresets(settings.cardPresets.map((x) => (x.id === id ? { id, name: x.name, ...now } : x)), { cardPreset: id });
     showDrawerToast(`“${old.name}” now looks like this card`, 'info');
   }
@@ -14737,6 +15207,7 @@
     openMenu(event, v.name, [
       ['Make it look like this card', () => updatePreset(v.id)],
       ['Rename', () => { view.renaming = v.id; renderActiveTab(); }],
+      ['Copy preset', () => copyPreset(v)],
       list.length < MAX_CARD_PRESETS && ['Make a copy', () => { const next = [...list]; next.splice(at + 1, 0, { ...list[at], id: genId('p'), name: `${v.name.slice(0, 35)} copy` }); setPresets(next); }],
       at > 0 && ['Move to the top', () => moveTo(0)],
       at > 0 && ['Move up', () => moveTo(at - 1)],
@@ -14818,11 +15289,106 @@
   }
 
   // --- All of them at once ---
-  function shownVersions() {
+  function groupVersions() {
     if (presetGroup === 'mine') return ownVersions();
     if (presetGroup === 'star') return CARD_VERSIONS.filter(isStarred);
     if (presetGroup === 'all') return everyVersion();
     return CARD_VERSIONS.filter((v) => v.groups.includes(presetGroup));
+  }
+
+  function shownVersions() {
+    const list = groupVersions();
+    const q = presetQuery.trim().toLowerCase();
+    return q ? list.filter((v) => v.name.toLowerCase().includes(q)) : list;
+  }
+
+  function exportOwnPresets() {
+    if (!settings.cardPresets.length) {
+      showDrawerToast('Save a preset first before exporting.', 'info');
+      return;
+    }
+    const blob = new Blob([JSON.stringify({ version: 1, cardPresets: settings.cardPresets }, null, 2)], { type: 'application/json' });
+    const url = makeObjectUrl(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'fit-rater-presets.json';
+    a.click();
+    trackTimeout(() => revokeObjectUrl(url), 1000);
+    showDrawerToast(`Exported ${plural(settings.cardPresets.length, 'preset')}`, 'info');
+  }
+
+  async function copyPreset(v) {
+    const clean = settings.cardPresets.find((x) => x.id === v.id) || v;
+    const text = JSON.stringify({ version: 1, cardPresets: [clean] }, null, 2);
+    try {
+      await navigator.clipboard.writeText(text);
+      showDrawerToast(`Copied preset “${v.name}”`, 'info');
+    } catch (_) {
+      showDrawerToast('Clipboard blocked — use Export yours instead.', 'warn');
+    }
+  }
+
+  function importPresetText(text) {
+    const parsed = JSON.parse(text);
+    const raw = Array.isArray(parsed) ? parsed : parsed && Array.isArray(parsed.cardPresets) ? parsed.cardPresets : null;
+    if (!raw) throw new Error('Expected a preset JSON file.');
+    const tmp = { cardPresets: raw };
+    tidyPresets(tmp);
+    if (!tmp.cardPresets.length) throw new Error('No valid presets found in that text.');
+    const existing = [...settings.cardPresets];
+    const names = new Set(existing.map((p) => p.name.toLowerCase()));
+    let added = 0;
+    let skipped = 0;
+    let full = false;
+    for (const p of tmp.cardPresets) {
+      if (names.has(p.name.toLowerCase())) {
+        skipped++;
+        continue;
+      }
+      if (existing.length >= MAX_CARD_PRESETS) {
+        full = true;
+        break;
+      }
+      let id = p.id;
+      while (existing.some((x) => x.id === id)) id = genId('p');
+      existing.push({ ...p, id });
+      names.add(p.name.toLowerCase());
+      added++;
+    }
+    setPresets(existing);
+    const notes = [];
+    if (skipped) notes.push(`${plural(skipped, 'duplicate')} skipped`);
+    if (full) notes.push(`${MAX_CARD_PRESETS} limit reached`);
+    const msg = added
+      ? `Imported ${plural(added, 'preset')}${notes.length ? ` (${notes.join(', ')})` : ''}`
+      : full ? `No room left (${MAX_CARD_PRESETS} is the most). Delete one first.` : `All ${plural(skipped, 'preset')} in that file are already saved.`;
+    showDrawerToast(msg, full && !added ? 'warn' : 'info');
+  }
+
+  function importOwnPresets() {
+    const fileInput = document.createElement('input');
+    fileInput.type = 'file';
+    fileInput.accept = '.json,application/json';
+    fileInput.addEventListener('change', async () => {
+      const file = fileInput.files && fileInput.files[0];
+      if (!file) return;
+      try {
+        importPresetText(await file.text());
+      } catch (err) {
+        showDrawerToast(`Could not import presets: ${err.message}`, 'warn');
+      }
+    });
+    fileInput.click();
+  }
+
+  async function pasteOwnPreset() {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (!text || !text.trim()) throw new Error('Clipboard is empty.');
+      importPresetText(text);
+    } catch (err) {
+      showDrawerToast(`Could not paste preset: ${err.message}`, 'warn');
+    }
   }
 
   function openGallery(open = true) {
@@ -14860,16 +15426,68 @@
   }
 
   function gallery() {
-    const list = shownVersions();
     const groups = [['all', 'All'], ['mine', 'Yours'], ['star', 'Starred'], ...PRESET_GROUPS];
+    const grid = h('div', { className: 'pick-grid', 'data-scroll': `presets-${presetGroup}` });
+    const matchCount = h('span', { className: 'sub', style: { 'white-space': 'nowrap' } });
+    const fillGrid = (paint = true) => {
+      const total = groupVersions().length;
+      const list = shownVersions();
+      matchCount.textContent = presetQuery.trim() ? `Showing ${list.length} of ${total}` : `${total}`;
+      if (list.length) grid.replaceChildren(...list.map(versionButton));
+      else if (presetQuery.trim()) grid.replaceChildren(h('p', { className: 'sub', text: `No presets match “${presetQuery.trim()}”.` }));
+      else grid.replaceChildren(h('p', { className: 'sub', text: presetGroup === 'mine' ? 'Nothing here yet. Change the card the way you like it, then save it here or beside the card.' : 'Star a preset and it stays here and beside the card.' }));
+      if (paint) drawMinis();
+    };
+    const clearSearch = h('button', {
+      className: 'flat', text: '×', title: 'Clear search', 'aria-label': 'Clear search',
+      style: { display: presetQuery ? '' : 'none', padding: '0 6px' },
+      on: {
+        click: () => {
+          presetQuery = '';
+          search.value = '';
+          clearSearch.style.display = 'none';
+          fillGrid(true);
+          search.focus();
+        },
+      },
+    });
+    const search = h('input', {
+      type: 'text', maxlength: 40, placeholder: 'Search presets…', 'aria-label': 'Search presets', 'data-focus': 'preset-search',
+      style: { width: '170px', flex: '0 0 auto' },
+      on: {
+        input: (e) => {
+          presetQuery = e.target.value;
+          clearSearch.style.display = presetQuery ? '' : 'none';
+          fillGrid(true);
+        },
+        keydown: (e) => {
+          if (e.key === 'Escape' && presetQuery) {
+            e.preventDefault();
+            e.stopPropagation();
+            presetQuery = '';
+            e.target.value = '';
+            clearSearch.style.display = 'none';
+            fillGrid(true);
+          }
+        },
+      },
+    });
+    search.value = presetQuery;
+    fillGrid(false);
     return h('div', { className: 'pick' },
       h('div', { className: 'row pick-head' },
         h('div', { className: 'seg', role: 'group', 'aria-label': 'Kind' }, groups.map(([id, label]) => pressable(label, presetGroup === id, () => { presetGroup = id; renderActiveTab(); }))),
+        search,
+        clearSearch,
+        matchCount,
         h('button', { className: 'go push', on: { click: () => openGallery(false) } }, 'Done ', key('Esc'))),
       shuffleBar(),
-      h('div', { className: 'pick-grid', 'data-scroll': `presets-${presetGroup}` }, list.length ? list.map(versionButton)
-        : h('p', { className: 'sub', text: presetGroup === 'mine' ? 'Nothing here yet. Change the card the way you like it, then save it here or beside the card.' : 'Star a preset and it stays here and beside the card.' })),
-      h('div', { className: 'row pick-save' }, saveField()));
+      grid,
+      h('div', { className: 'row pick-save' },
+        saveField(),
+        h('button', { className: 'flat push', text: 'Export yours', disabled: !settings.cardPresets.length, on: { click: exportOwnPresets } }),
+        h('button', { className: 'flat', text: 'Paste', title: 'Paste a preset JSON from the clipboard', on: { click: pasteOwnPreset } }),
+        h('button', { className: 'flat', text: 'Import…', on: { click: importOwnPresets } })));
   }
 
   // --- The choices in the side panel, each shown the way it looks ---
@@ -16373,7 +16991,7 @@
 
   function renderAppSettingsTab(token) {
     const [leftCol, rightCol] = addSplit('even');
-    leftCol.append(renderTagsCard(), renderRatingCard());
+    leftCol.append(renderTagsCard(), renderRatingCard(), renderGuessCard(token));
     rightCol.append(renderAppBackupCard(token), renderFilesCard(token));
   }
 
@@ -16451,6 +17069,188 @@
       card.appendChild(reset);
     }
     return card;
+  }
+
+  function renderGuessCard(token) {
+    const lbl = el('label', 'field', 'Guess sensitivity');
+    const pick = document.createElement('select');
+    for (const [value, text] of [['strict', 'Stricter (fewer wrong guesses)'], ['balanced', 'Balanced'], ['more', 'More guesses']]) {
+      pick.appendChild(new Option(text, value));
+    }
+    pick.value = settings.guessLimit || 'balanced';
+    pick.addEventListener('change', () => {
+      patchSettings({ guessLimit: pick.value });
+      if (session) showGuesses();
+    });
+    lbl.appendChild(pick);
+    const summaryEl = el('div', 'muted', 'Checking saved faces…');
+    const groupsEl = el('div', 'row');
+    const btnRow = el('div', 'row');
+    const exportBtn = el('button', 'btn sm', 'Export faces');
+    exportBtn.type = 'button';
+    exportBtn.disabled = true;
+    exportBtn.addEventListener('click', () => exportFaceBank().catch((err) => logStatus(`Could not export faces: ${err.message}`, 'err')));
+
+    const importBtn = el('button', 'btn sm', 'Import faces…');
+    importBtn.type = 'button';
+    importBtn.addEventListener('click', () => {
+      const fileInput = document.createElement('input');
+      fileInput.type = 'file';
+      fileInput.accept = '.json,application/json';
+      fileInput.addEventListener('change', async () => {
+        const file = fileInput.files && fileInput.files[0];
+        if (!file) return;
+        try {
+          const count = await importFaceBank(file);
+          logStatus(count ? `Imported faces for ${plural(count, 'group')}.` : 'No new faces found in that file.', 'ok');
+          refreshSummary();
+          if (session) showGuesses();
+        } catch (err) {
+          logStatus(`Could not import faces: ${err.message}`, 'err');
+        }
+      });
+      fileInput.click();
+    });
+
+    const clearBtn = el('button', 'btn sm', 'Clear saved faces');
+    clearBtn.type = 'button';
+    clearBtn.disabled = true;
+    clearBtn.addEventListener('click', () => {
+      clearSavedFaces()
+        .then(() => {
+          logStatus('Cleared saved cross-stage face memory.', 'ok');
+          refreshSummary();
+          if (session) showGuesses();
+        })
+        .catch((err) => logStatus(`Could not clear saved faces: ${err.message}`, 'err'));
+    });
+    btnRow.append(exportBtn, importBtn, clearBtn);
+
+    const memberListEl = el('div', 'row');
+    let expandedGroupId = '';
+    const refreshSummary = () => {
+      FaceBank.listAll().then((rows) => {
+        if (token !== renderToken) return;
+        let totalFaces = 0;
+        const activeRows = [];
+        for (const row of rows) {
+          if (!row || !row.groupId || !row.members || typeof row.members !== 'object') continue;
+          const members = Object.entries(row.members)
+            .filter(([k, list]) => k && Array.isArray(list) && list.length > 0)
+            .map(([k, list]) => ({ key: k, count: list.length }))
+            .sort((a, b) => a.key.localeCompare(b.key));
+          const count = members.reduce((sum, m) => sum + m.count, 0);
+          if (count > 0) {
+            totalFaces += count;
+            activeRows.push({ groupId: row.groupId, count, members });
+          }
+        }
+        if (expandedGroupId && !activeRows.some((r) => r.groupId === expandedGroupId)) expandedGroupId = '';
+        const hasFaces = activeRows.length > 0;
+        exportBtn.disabled = !hasFaces;
+        clearBtn.disabled = !hasFaces;
+        summaryEl.textContent = hasFaces
+          ? `${totalFaces} saved ${totalFaces === 1 ? 'face' : 'faces'} across ${activeRows.length} ${activeRows.length === 1 ? 'group' : 'groups'}. Click a group to see members.`
+          : 'No saved cross-stage faces yet.';
+        groupsEl.replaceChildren();
+        memberListEl.replaceChildren();
+        for (const { groupId, count, members } of activeRows) {
+          const group = rosters.find((r) => r.id === groupId);
+          const groupLabel = group ? group.name : groupId;
+          const btn = el('button', 'tag-pill', `${groupLabel} (${count})${expandedGroupId === groupId ? ' ▾' : ''}`);
+          btn.type = 'button';
+          btn.title = `Show or hide saved member faces for ${groupLabel}`;
+          btn.addEventListener('click', () => {
+            expandedGroupId = expandedGroupId === groupId ? '' : groupId;
+            refreshSummary();
+          });
+          groupsEl.appendChild(btn);
+          if (expandedGroupId === groupId) {
+            const forgetAll = el('button', 'btn sm', `Forget all ${groupLabel}`);
+            forgetAll.type = 'button';
+            forgetAll.addEventListener('click', () => {
+              forgetGroupFaces(groupId)
+                .then(() => {
+                  logStatus(`Forgot saved faces for ${groupLabel}.`, 'ok');
+                  refreshSummary();
+                  if (session) showGuesses();
+                })
+                .catch((err) => logStatus(`Could not forget group faces: ${err.message}`, 'err'));
+            });
+            for (const { key: memberKey, count: mCount } of members) {
+              const matchedMember = group && group.members.find((m) => nameKey(m.name) === memberKey);
+              const memberLabel = matchedMember ? matchedMember.name : memberKey;
+              const pill = el('button', 'tag-pill', `${memberLabel} (${mCount}) ×`);
+              pill.type = 'button';
+              pill.title = `Forget saved faces for ${memberLabel}`;
+              pill.addEventListener('click', () => {
+                forgetMemberFaces(groupId, memberKey)
+                  .then(() => {
+                    logStatus(`Forgot saved faces for ${memberLabel} (${groupLabel}).`, 'ok');
+                    refreshSummary();
+                    if (session) showGuesses();
+                  })
+                  .catch((err) => logStatus(`Could not forget member faces: ${err.message}`, 'err'));
+              });
+              memberListEl.appendChild(pill);
+            }
+            memberListEl.appendChild(forgetAll);
+            if (members.length >= 2) {
+              const mergeRow = el('div', 'row');
+              const fromPick = document.createElement('select');
+              const toPick = document.createElement('select');
+              for (const { key: memberKey } of members) {
+                const matchedMember = group && group.members.find((m) => nameKey(m.name) === memberKey);
+                const label = matchedMember ? matchedMember.name : memberKey;
+                fromPick.appendChild(new Option(label, memberKey));
+                toPick.appendChild(new Option(label, memberKey));
+              }
+              toPick.selectedIndex = 1;
+              const mergeBtn = el('button', 'btn sm', 'Merge');
+              mergeBtn.type = 'button';
+              mergeBtn.addEventListener('click', () => {
+                if (fromPick.value === toPick.value) {
+                  logStatus('Pick two different members to merge.', 'info');
+                  return;
+                }
+                const fromLabel = fromPick.options[fromPick.selectedIndex].text;
+                const toLabel = toPick.options[toPick.selectedIndex].text;
+                mergeMemberFaces(groupId, fromPick.value, toPick.value)
+                  .then(() => {
+                    logStatus(`Merged ${fromLabel} into ${toLabel} (${groupLabel}).`, 'ok');
+                    refreshSummary();
+                    if (session) showGuesses();
+                  })
+                  .catch((err) => logStatus(`Could not merge saved faces: ${err.message}`, 'err'));
+              });
+              mergeRow.append(el('span', 'muted', 'Merge '), fromPick, el('span', 'muted', ' into '), toPick, mergeBtn);
+              memberListEl.appendChild(mergeRow);
+            }
+          }
+        }
+      }).catch(() => { summaryEl.textContent = 'Saved face memory could not be read.'; });
+    };
+    refreshSummary();
+
+    return makeCard(
+      'Face guessing',
+      makeCheckbox('Guess who is in each picture on Sort', settings.guessWho, (on) => {
+        patchSettings({ guessWho: on });
+        if (on && session) findFaces();
+      }),
+      makeCheckbox('Remember faces across stages for each group', settings.rememberFaces, (on) => {
+        patchSettings({ rememberFaces: on });
+        if (on) forgottenHere.clear();
+        if (on && session) ensureFaceBank().then(() => { showGuesses(); findFaces(); });
+        else if (session) showGuesses();
+      }),
+      lbl,
+      summaryEl,
+      groupsEl,
+      memberListEl,
+      btnRow,
+      el('div', 'muted', 'Saved face memory stays in a separate local database in this browser and never leaves your computer.')
+    );
   }
 
   // =========================================================================
@@ -18503,14 +19303,19 @@
   let coming = null; // { sessionId, at, total }
   let comingTimer = null;
 
-  function showComing({ sessionId, at, total, done }) {
+  function showComing({ sessionId, at, total, kept, blurry, done }) {
     if (comingTimer !== null) cancelTimer(comingTimer);
     const ended = done || !(total > 0);
     // Without news for a while, the YouTube tab was closed. While it waits for an ad, news keeps coming.
     comingTimer = ended ? null : trackTimeout(() => showComing({ done: true }), 60000);
     const was = coming;
     coming = ended ? null : { sessionId, at, total };
-    comingEl.textContent = coming ? `Capturing ${at} of ${total}` : '';
+    if (coming) {
+      const parts = [`Capturing ${at} of ${total}`];
+      if (Number.isFinite(kept)) parts.push(`${kept} kept`);
+      if (blurry > 0) parts.push(`${blurry} blurry`);
+      comingEl.textContent = parts.join(' · ');
+    } else comingEl.textContent = '';
     // The sorted screen says whether more is on its way
     if (Boolean(was) !== Boolean(coming)) refreshView();
   }
@@ -18681,10 +19486,33 @@
         renderActiveTab();
       });
     }
+    const faceRow = el('div', 'muted', '');
+    if (typeof FaceBank !== 'undefined') {
+      FaceBank.listAll().then((rows) => {
+        if (token !== renderToken) return;
+        let totalFaces = 0;
+        let groupCount = 0;
+        for (const r of rows) {
+          if (!r || !r.groupId || !plainObject(r.members)) continue;
+          const count = Object.values(r.members).reduce((sum, list) => sum + (Array.isArray(list) ? list.length : 0), 0);
+          if (count > 0) {
+            totalFaces += count;
+            groupCount++;
+          }
+        }
+        if (!totalFaces) return;
+        faceRow.textContent = `Saved face memory (${totalFaces} ${totalFaces === 1 ? 'face' : 'faces'} across ${groupCount} ${groupCount === 1 ? 'group' : 'groups'}) is stored separately. `;
+        const exp = el('button', 'btn sm', 'Export faces');
+        exp.type = 'button';
+        exp.addEventListener('click', () => exportFaceBank().catch((err) => logStatus(`Could not export faces: ${err.message}`, 'err')));
+        faceRow.appendChild(exp);
+      }).catch(() => {});
+    }
     return makeCard(
       'Backup',
       usage,
       row,
+      faceRow,
       el('div', 'muted', 'Everything is stored only in this browser. In Brave, keep “Forget me when I close this site” off for this page, or your photos are erased.')
     );
   }
