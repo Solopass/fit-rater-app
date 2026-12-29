@@ -5,7 +5,7 @@
   // =========================================================================
   // 1. Config & Seed Data (Pure)
   // =========================================================================
-  const SCRIPT_VERSION = '4.3.0'; // Shown in the panel; keep in step with @version
+  const SCRIPT_VERSION = '4.4.0'; // Shown in the panel; keep in step with @version
   const IN_APP = true; // The Fit Rater app is built from this file, with this set to true
   const SCHEMA_VERSION = 1;
   const DB_NAME = 'kpop-fit-rater';
@@ -2624,6 +2624,7 @@
       if (theirs.crops[frameId]) out.crops[frameId] = theirs.crops[frameId];
       if (theirs.originals[frameId]) out.originals[frameId] = theirs.originals[frameId];
       if (theirs.faces && theirs.faces[frameId]) out.faces[frameId] = theirs.faces[frameId];
+      if (theirs.cuts[frameId]) out.cuts[frameId] = theirs.cuts[frameId];
       if (theirs.softness && Object.prototype.hasOwnProperty.call(theirs.softness, frameId)) {
         out.softness = out.softness && typeof out.softness === 'object' ? out.softness : {};
         out.softness[frameId] = theirs.softness[frameId];
@@ -2793,6 +2794,7 @@
   //   stars      [frameId]                pictures chosen for the card, in order
   //   crops      { frameId: crop }        crops of pictures that aren't a member's main one
   //   faces      { frameId: [[x, y, h]] } where the faces are, see who.js
+  //   cuts       { frameId: { from, box } } pictures cut out of a group picture, see cuts.js
   //   originals  { frameId: frameId }     the picture an enhanced one came from, unless it is a main one
   // =========================================================================
   const GROUP_PILE = 'group';
@@ -2808,7 +2810,7 @@
   function tidyPictures(s) {
     const text = (id) => typeof id === 'string' && id !== '';
     s.stars = Array.isArray(s.stars) ? [...new Set(s.stars.filter(text))] : [];
-    for (const key of ['crops', 'originals', 'faces']) if (!s[key] || typeof s[key] !== 'object') s[key] = {};
+    for (const key of ['crops', 'originals', 'faces', 'cuts']) if (!s[key] || typeof s[key] !== 'object') s[key] = {};
     const seen = new Set(Object.values(s.members).flatMap((m) => (m ? [m.frameId, m.originalFrameId] : [])).filter(Boolean));
     const homeless = [];
     s.sorted = (Array.isArray(s.sorted) ? s.sorted : []).filter((x) => {
@@ -2824,6 +2826,8 @@
       const next = m && !m.frameId && s.sorted.find((x) => x.to === id);
       if (next) setMainPicture(s, id, next.frameId);
     }
+    const here = new Set(sessionFrameIds(s));
+    for (const [id, cut] of Object.entries(s.cuts)) if (!here.has(id) || !cut || !Array.isArray(cut.box)) delete s.cuts[id];
     return tidyCardEdits(s);
   }
 
@@ -2875,14 +2879,15 @@
   }
 
   // The first chosen picture is the main one. Without one, the main picture stays unless it is blurry
-  // and a sharp one came in.
+  // and a sharp one came in. A cut from a group picture is smaller, so any other sharp picture goes before it.
   function settleMain(s, memberId, list, isBlurry) {
     const own = list.filter((p) => p.to === memberId);
     const has = (id) => own.some((p) => p.id === id);
     const now = s.members[memberId].frameId;
     let next = s.stars.find(has);
-    if (!next && has(now) && !isBlurry(now)) next = now;
-    if (!next) next = (own.find((p) => !isBlurry(p.id)) || own.find((p) => p.id === now) || own[0] || { id: '' }).id;
+    const whole = own.find((p) => !isCut(s, p.id) && !isBlurry(p.id));
+    if (!next && has(now) && !isBlurry(now) && !(whole && isCut(s, now))) next = now;
+    if (!next) next = (whole || own.find((p) => !isBlurry(p.id)) || own.find((p) => p.id === now) || own[0] || { id: '' }).id;
     const time = own.find((p) => p.id === now);
     setMainPicture(s, memberId, next, time ? time.time : 0);
   }
@@ -2920,7 +2925,8 @@
   }
 
   // The pictures a card uses for one member or the group pile: the main one, the chosen ones, then
-  // one sharp picture from each other burst, and blurry ones only when nothing else is left
+  // one sharp picture from each other burst, then cuts from group pictures, and blurry ones only when
+  // nothing else is left
   function cardPictures(s, place, count, list, isBlurry = () => false) {
     const own = list.filter((p) => p.to === place);
     const byId = new Map(own.map((p) => [p.id, p]));
@@ -2934,7 +2940,8 @@
       (bursts.has(p.burst) ? more : fresh).push(p);
       bursts.add(p.burst);
     }
-    return [...chosen, ...fresh, ...more, ...rest.filter((p) => isBlurry(p.id))].slice(0, count).map((p) => p.id);
+    const wholeFirst = [...fresh, ...more].sort((a, b) => isCut(s, a.id) - isCut(s, b.id));
+    return [...chosen, ...wholeFirst, ...rest.filter((p) => isBlurry(p.id))].slice(0, count).map((p) => p.id);
   }
 
   // Puts a picture in one of the spots a card gives a member. A picture already there trades places.
@@ -3037,7 +3044,7 @@
     const onFace = cropFromFaces((s.faces || {})[id], list[at].to === GROUP_PILE);
     const near = list
       .map((p, i) => ({ p, far: Math.abs(i - at) }))
-      .filter(({ p, far }) => far && p.burst === list[at].burst && p.to === list[at].to && moved(p.id))
+      .filter(({ p, far }) => far && p.burst === list[at].burst && p.to === list[at].to && isCut(s, p.id) === isCut(s, id) && moved(p.id))
       .sort((a, b) => a.far - b.far)[0];
     return near ? moved(near.p.id) : onFace;
   }
@@ -3212,6 +3219,109 @@
     if (!isGroup) return normalizeCrop({ fx: x, fy: y + tall * 1.2, zoom: 1 });
     const xs = faces.map((f) => f[0]);
     return normalizeCrop({ fx: (Math.min(...xs) + Math.max(...xs)) / 2, zoom: 1 });
+  }
+
+  // =========================================================================
+  // App only: one picture of several members becomes a picture for each of them (Pure)
+  // build-app.js puts this file after who.js. The screen for it is in split.js.
+  //
+  // A cut is a picture of its own, so it can be sorted, rated and put on a card like any other.
+  //   cuts  { frameId: { from, box: [x, y, w, h] } }  the picture it came from, and which part, as shares
+  // =========================================================================
+  const CUT_LEAST = 0.03; // No side of a box is shorter than this share of the picture
+  const isCut = (s, id) => Boolean(s.cuts && s.cuts[id]);
+  const cutsFrom = (s, from) => Object.keys(s.cuts || {}).filter((id) => s.cuts[id].from === from);
+
+  function tidyBox({ x, y, w, h }) {
+    const wide = clamp(w, CUT_LEAST, 1);
+    const tall = clamp(h, CUT_LEAST, 1);
+    return { x: clamp(x, 0, 1 - wide), y: clamp(y, 0, 1 - tall), w: wide, h: tall };
+  }
+
+  // From above the hair to the shoes, and as wide as someone who dances. It ends where the next face begins.
+  // `shape` is the width of the picture divided by its height.
+  function boxAround(face, faces, shape) {
+    const top = Math.max(0, face.y - face.h * 1.2);
+    const bottom = Math.min(1, face.y + face.h * 8);
+    const wide = (n) => (face.h * n) / shape;
+    let left = face.x - wide(2.3);
+    let right = face.x + wide(2.3);
+    for (const other of faces) {
+      if (other === face || other.y < top || other.y > bottom) continue;
+      const half = (other.h * 0.5) / shape;
+      if (other.x > face.x) right = Math.min(right, Math.max(other.x - half, face.x + wide(0.8)));
+      else left = Math.max(left, Math.min(other.x + half, face.x - wide(0.8)));
+    }
+    left = Math.max(0, left);
+    return tidyBox({ x: left, y: top, w: Math.min(1, right) - left, h: bottom - top });
+  }
+
+  // Who each face is. Nobody is in a picture twice, so the surest one is named first and then no longer
+  // stands in the way of the others. `taken` are members that already have a box. Returns names in the order of `faces`.
+  function nameFaces(faces, examples, limit = FACE_LIMIT, taken = []) {
+    const names = faces.map(() => '');
+    let left = [...examples].filter(([to]) => !taken.includes(to));
+    while (left.length) {
+      const [best] = faces.map((face, i) => ({ i, who: !names[i] && face.d ? whoIs(face, left, limit) : null }))
+        .filter((x) => x.who).sort((a, b) => a.who.gap - b.who.gap);
+      if (!best) break;
+      names[best.i] = best.who.to;
+      left = left.filter(([to]) => to !== best.who.to);
+    }
+    return names;
+  }
+
+  // The people in a picture from left to right, without those far behind
+  function peopleIn(faces, shape) {
+    const tallest = Math.max(0, ...faces.map((f) => f.h));
+    const near = faces.filter((f) => f.h > tallest * 0.5).sort((a, b) => a.x - b.x);
+    return near.map((face) => ({ to: '', face, ...boxAround(face, near, shape) }));
+  }
+
+  // The face of a box, as shares of the box. Null when it lies outside.
+  function faceInBox(face, box) {
+    if (!face) return null;
+    const place = [(face.x - box.x) / box.w, (face.y - box.y) / box.h, face.h / box.h].map((n) => Math.round(n * 1000) / 1000);
+    return place[0] >= 0 && place[0] <= 1 && place[1] >= 0 && place[1] <= 1 ? place : null;
+  }
+
+  function removeCut(s, id, ctx) {
+    placePictures(s, [id], '', ctx);
+    s.staging = s.staging.filter((x) => x.frameId !== id);
+    s.stars = s.stars.filter((x) => x !== id);
+    for (const part of [s.cuts, s.crops, s.faces]) delete part[id];
+  }
+
+  // `parts` is everything cut from picture `from`: [{ id, to, box, face, instead }]. Cuts made before that are not in it go.
+  // `instead` is the cut a new one replaces, which passes on its place on the card.
+  // `also` are pictures that go to the group pile along with it, such as the rest of its burst.
+  function putCuts(s, from, parts, also = [], ctx = {}) {
+    const list = pictureList(s, ctx.timeOf);
+    const { time } = list.find((p) => p.id === from) || { time: 0 };
+    const kept = new Set(parts.map((p) => p.id));
+    s.stars = s.stars.map((star) => (parts.find((p) => p.instead === star) || { id: star }).id);
+    for (const id of cutsFrom(s, from)) if (!kept.has(id)) removeCut(s, id, ctx);
+    for (const { id, to, box, face } of parts) {
+      if (!isCut(s, id)) {
+        s.cuts[id] = { from, box: [box.x, box.y, box.w, box.h] };
+        s.faces[id] = face ? [face] : [];
+        s.staging.push({ frameId: id, time });
+      }
+      const now = pictureList(s, ctx.timeOf).find((p) => p.id === id);
+      if (now && now.to !== to) placePictures(s, [id], to, ctx);
+    }
+    const unsorted = list.filter((p) => !p.to && (p.id === from || also.includes(p.id))).map((p) => p.id);
+    if (unsorted.length) placePictures(s, unsorted, GROUP_PILE, ctx);
+  }
+
+  // One picture for each burst of group shots nobody has split yet, the sharpest and with most faces
+  function groupShotsToSplit(s, list, isBlurry = () => false) {
+    const sources = new Set(Object.values(s.cuts || {}).map((c) => c.from));
+    const bursts = new Map();
+    for (const p of list) if (p.to === GROUP_PILE && !isCut(s, p.id)) bursts.set(p.burst, [...(bursts.get(p.burst) || []), p]);
+    const faces = (p) => ((s.faces || {})[p.id] || []).length;
+    return [...bursts.values()].filter((shots) => !shots.some((p) => sources.has(p.id)))
+      .map((shots) => [...shots].sort((a, b) => isBlurry(a.id) - isBlurry(b.id) || faces(b) - faces(a))[0].id);
   }
 
   // =========================================================================
@@ -7025,7 +7135,21 @@
     .strip .in img { opacity: 1; }
     .strip [aria-current] { box-shadow: 0 0 0 3px #ffffff; z-index: 1; }
     :is(.strip, .gridv) .st { position: absolute; right: 2px; top: 2px; background: #ffffff; color: #161616; border-radius: 3px; font-size: 12px; line-height: 1; padding: 3px 5px; font-weight: 600; }
+    .strip .part img { object-position: 50% 12%; }
+    .gridv .part img { object-fit: contain; background: #0e0e0e; }
     .strip .st:empty { display: none; }
+    .fr .dock .to-split { flex: none; min-height: 40px; }
+    .splitting h2 { font-size: 17px !important; margin: 0 6px 0 4px; }
+    .fr .splitting .gbar { padding: 8px; gap: 10px; }
+    .fr .splitting .gbar .go { background: #ffffff; color: #161616; }
+    .splitting .shot { container-type: size; }
+    .cuts { position: absolute; inset: 0; margin: auto; width: min(100cqw, 100cqh * var(--shape)); aspect-ratio: var(--shape); overflow: hidden; cursor: crosshair; user-select: none; touch-action: none; }
+    .cuts > img { width: 100%; height: 100%; display: block; pointer-events: none; }
+    .cut { position: absolute; box-shadow: 0 0 0 2px var(--c, #ffffff); border-radius: 3px; cursor: move; opacity: 0.75; }
+    .cut:not(.named) { box-shadow: none; outline: 2px dashed #ffffff; }
+    .cut.now { opacity: 1; z-index: 1; box-shadow: 0 0 0 2px var(--c, #ffffff), 0 0 0 5px #ffffff; }
+    .cut b { position: absolute; left: 0; top: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 3px 8px; border-radius: 3px 0 6px; background: var(--c, #ffffff); color: #161616; font-size: 14px; font-weight: 600; }
+    .cut .grip { position: absolute; right: -4px; bottom: -4px; width: 20px; height: 20px; cursor: nwse-resize; background: linear-gradient(135deg, transparent 50%, var(--c, #ffffff) 50%); }
     .finish { height: 100%; display: grid; gap: 18px; place-content: center; justify-items: center; text-align: center; padding: 20px; }
     .finish h1 { font-size: 34px !important; }
     .piles { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; }
@@ -10021,7 +10145,7 @@
   function resetView() {
     Object.assign(view, {
       at: '', done: false, burst: true, grid: false, filter: 'all', picked: new Set(), lastPicked: '',
-      checking: '', checkIds: [], full: false, zoom: false, zoomAt: '50% 50%', who: '', shot: '', look: 'one', spot: null, free: false, typeNow: false, page: 0,
+      checking: '', checkIds: [], split: null, full: false, zoom: false, zoomAt: '50% 50%', who: '', shot: '', look: 'one', spot: null, free: false, typeNow: false, page: 0,
       startedAt: 0, presses: 0, seconds: 0, addingTag: false, gallery: false, renaming: '',
     });
   }
@@ -10033,7 +10157,7 @@
   const isStageScreen = (tab) => tab === 'stage' || STEPS.some(([id]) => id === tab);
 
   // --- The open stage's pictures ---
-  const stagePictures = new Map(); // id to { time, url, thumb, missing }
+  const stagePictures = new Map(); // id to { time, url, thumb, blob, shape, missing }
   const sharpness = {};
   let blurry = new Set();
   let loadingPictures = null;
@@ -10101,6 +10225,7 @@
             url,
             thumb: thumb && thumb.blob instanceof Blob ? makeObjectUrl(thumb.blob) : url,
             blob: url ? frame.blob : null,
+            shape: frame && frame.width > 0 && frame.height > 0 ? frame.width / frame.height : 16 / 9,
             missing: !url,
           });
         }
@@ -10125,7 +10250,9 @@
     const known = session.sharpness || {};
     const knownSoft = session.softness || {};
     const softness = { ...knownSoft };
-    const queue = allPictures().map((p) => p.id);
+    // Cuts are as sharp as the group picture they came from
+    const measured = () => allPictures().filter((p) => !isCut(session, p.id));
+    const queue = measured().map((p) => p.id);
     const canvas = document.createElement('canvas');
     canvas.width = 240;
     canvas.height = 270;
@@ -10157,14 +10284,15 @@
     session.sharpness = { ...sharpness }; // Goes along with the next save
     if (Object.keys(softness).length) session.softness = { ...softness };
     const before = [...blurry].sort().join();
-    const list = allPictures();
+    const list = measured();
     const softBlurry = softnessBlurryPictures(list, softness);
     const sharpBlurry = blurryPictures(list, sharpness);
     const softCountByBurst = new Map();
     for (const p of list) if (Number.isFinite(softness[p.id])) softCountByBurst.set(p.burst, (softCountByBurst.get(p.burst) || 0) + 1);
     blurry = new Set(list.filter((p) => ((softCountByBurst.get(p.burst) || 0) >= 2 ? softBlurry : sharpBlurry).has(p.id)).map((p) => p.id));
+    for (const [id, cut] of Object.entries(session.cuts)) if (blurry.has(cut.from)) blurry.add(id);
     if ([...blurry].sort().join() !== before && isStageScreen(activeTab) && !isTypingInDrawer() && !dragging) renderActiveTab();
-    if (session && allPictures().some((p) => (!(p.id in sharpness) || (typeof softnessOf === 'function' && !(p.id in softness))) && (stagePictures.get(p.id) || {}).blob)) measureSharpness();
+    if (session && measured().some((p) => (!(p.id in sharpness) || (typeof softnessOf === 'function' && !(p.id in softness))) && (stagePictures.get(p.id) || {}).blob)) measureSharpness();
   }
 
   // Decoded pictures are kept a while, so the next one shows without a blank moment
@@ -10254,6 +10382,7 @@
     }
     view.picked.clear();
     view.checking = '';
+    view.split = null;
     view.spot = null;
     view.done = !allPictures().some((p) => !p.to);
     scheduleSave();
@@ -10296,6 +10425,7 @@
       tab = 'sort';
     }
     view.zoom = false;
+    view.split = null;
     view.spot = null;
     if (tab === 'sort') view.done = !allPictures().some((p) => !p.to);
     if (tab === 'card' && view.full) setFullScreen(false);
@@ -10411,7 +10541,7 @@
       }
       // A picture that just came in may still be loading
       if (thumbOf(p.id) && b.firstChild.src !== thumbOf(p.id)) b.firstChild.src = thumbOf(p.id);
-      const words = [i && list[i - 1].burst !== p.burst && 'gap', faded && p.to && 'done', inScope.has(p.id) && 'in', blurry.has(p.id) && 'blur'];
+      const words = [i && list[i - 1].burst !== p.burst && 'gap', faded && p.to && 'done', inScope.has(p.id) && 'in', blurry.has(p.id) && 'blur', isCut(session, p.id) && 'part'];
       b.className = words.filter(Boolean).join(' ');
       b.style.setProperty('--c', placeColor(p.to));
       b.draggable = Boolean(draggable);
@@ -10481,7 +10611,7 @@
     helpEl.replaceChildren(
       h('div', { className: 'row' }, h('h2', { text: 'All keys' }), h('button', { className: 'push', text: 'Close', on: { click: () => helpEl.close() } })),
       h('div', { className: 'fr-helpgrid' },
-        table('Sort', [['Enter', 'Yes to the guess'], ['C', 'Check all guesses, one member at a time'], ['1 to 9', 'Give the outlined pictures to a member'], ['Shift + number', 'Only this shot, or the whole burst when bursts are off'], ['0', 'Group picture'], ['X', 'Skip. Skipped pictures are kept'], ['← or →', 'Shot by shot'], ['↑ or ↓', 'Burst by burst'], ['Space', 'Put it on the card'], ['B', 'Whole bursts on or off'], ['G', 'Grid, to select many at once'], ['Backspace', 'Back to unsorted']]),
+        table('Sort', [['Enter', 'Yes to the guess'], ['C', 'Check all guesses, one member at a time'], ['1 to 9', 'Give the outlined pictures to a member'], ['Shift + number', 'Only this shot, or the whole burst when bursts are off'], ['0', 'Group picture'], ['X', 'Skip. Skipped pictures are kept'], ['← or →', 'Shot by shot'], ['↑ or ↓', 'Burst by burst'], ['S', 'Split a group picture into one for each member'], ['Space', 'Put it on the card'], ['B', 'Whole bursts on or off'], ['G', 'Grid, to select many at once'], ['Backspace', 'Back to unsorted']]),
         table('Rate', [['1 to 0', 'Score. 0 is 10'], ['8 then 5', 'Makes 8.5'], ['↑ or ↓', 'Half a point'], ['← or →', 'Pictures of this member'], ['Space', 'Put it on the card'], ['M', 'Make it the main picture'], ['C', 'Compare two pictures'], ['V', 'See all pictures'], ['Q to K', 'Tags'], ['L', 'Favorite'], ['N', 'Note'], ['Backspace', 'Clear the score']]),
         table('Card', [['P', 'All presets'], ['R', 'Shuffle'], ['← or →', 'Other presets, or other pictures for the one you clicked'], ['1 to 5', 'Pictures of each member'], ['M', 'Trade places or move freely'], ['A', 'Add text'], ['Del', 'Hide or take off what you clicked'], ['Arrows', 'Move it a little. Shift moves it more'], ['+ or -', 'Bigger or smaller'], ['[ or ]', 'To the back or front'], ['T', 'Group picture on top'], ['O', 'One card per member'], ['Enter', 'Copy the picture'], ['S', 'Save the PNG']]),
         table('Everywhere', [['Enter', 'The next step'], ['Z', 'Undo'], ['Shift + Z', 'Redo'], ['F', 'Full screen'], ['/ or Ctrl + K', 'Find anything'], ['Esc', 'Back out of what is open']])),
@@ -10676,6 +10806,7 @@
     if (activeTab === 'card' && view.gallery) return () => openGallery(false);
     if (view.zoom) return () => { view.zoom = false; renderActiveTab(); };
     if (view.full) return () => setFullScreen(false);
+    if (activeTab === 'sort' && view.split) return stopSplit;
     if (activeTab === 'sort' && view.checking) return stopChecking;
     if (activeTab === 'sort' && view.grid) return view.picked.size ? () => { view.picked.clear(); renderActiveTab(); } : () => showGrid(false);
     if (activeTab === 'rate' && view.look !== 'one') return () => { view.look = 'one'; renderActiveTab(); };
@@ -11070,8 +11201,12 @@
     const guessing = list.some((p) => !p.to);
     const saved = session.faces || {};
     const at = Math.max(0, list.findIndex((p) => p.id === view.at));
-    return [...list.slice(at), ...list.slice(0, at)]
-      .filter((p) => !looks.has(p.id) && (guessing || !saved[p.id]) && (stagePictures.get(p.id) || {}).blob)
+    // Splitting needs the group pictures, and a few of each member to compare with
+    const first = !view.split ? [] : [view.split.id, ...memberIds().flatMap((id) => list.filter((p) => p.to === id && !isCut(session, p.id)).slice(0, 4).map((p) => p.id)), ...view.split.queue];
+    const wanted = new Set(first);
+    const byId = new Map(list.map((p) => [p.id, p]));
+    return [...new Set([...first.map((id) => byId.get(id)).filter(Boolean), ...list.slice(at), ...list.slice(0, at)])]
+      .filter((p) => !looks.has(p.id) && !isCut(session, p.id) && (guessing || !saved[p.id] || wanted.has(p.id)) && (stagePictures.get(p.id) || {}).blob)
       .map((p) => p.id);
   }
 
@@ -14002,6 +14137,10 @@
   }
 
   function sortTo(to, flip) {
+    if (view.split) {
+      nameBox(to);
+      return;
+    }
     if (!view.done || view.grid) putPictures(to, sortScope(flip));
   }
 
@@ -14075,6 +14214,7 @@
   }
 
   function sortMenu(e, id) {
+    if (view.split) return;
     if (id && view.grid && !view.picked.has(id)) {
       view.picked = new Set([id]);
       renderActiveTab();
@@ -14091,6 +14231,7 @@
       ['Skip', () => sortTo(SKIP_PILE), 'X', placeColor(SKIP_PILE)],
       ['Back to unsorted', () => sortTo(''), '⌫'],
       !view.grid && ['On the card', () => star(view.at), 'Space'],
+      [view.grid && ids.length > 1 ? 'Split each by member' : 'Split by member', () => openSplit(view.grid ? ids : [view.at]), 'S'],
       ['Save as files', () => savePictureFiles(ids)],
       !view.grid && ['Open the video here', () => window.open(`${watchUrl(session.videoId)}&t=${Math.floor(pictureTime(view.at) || 0)}s`, '_blank', 'noopener')],
       ...videoOutfits.filter((x) => x !== session.videoId).map((x) => [`Move to ${outfitTabLabel(x)}`, () => moveToOutfit(ids, x)]),
@@ -14141,7 +14282,8 @@
     loosePictures = [];
     loadCaptureRows((f) => videoOf(f.videoId) === videoOf(forStage)).then((rows) => {
       if (looseFor !== forStage) return;
-      loosePictures = rows.filter((r) => r.details.place === 'library').map((r) => r.details);
+      // Cuts (see split.js) are left out, because those were taken back with Undo
+      loosePictures = rows.filter((r) => r.details.place === 'library' && !r.details.id.startsWith('c-')).map((r) => r.details);
       if (loosePictures.length && session && session.videoId === forStage && activeTab === 'sort') renderActiveTab();
     }).catch(() => {});
   }
@@ -14164,7 +14306,8 @@
 
   function placeButton(to, k, label) {
     const count = allPictures().filter((p) => p.to === to).length;
-    const guessed = !view.grid && !view.done && guessFor(view.at) === to;
+    const box = view.split && view.split.boxes[view.split.at];
+    const guessed = view.split ? Boolean(box) && box.to === to : !view.grid && !view.done && guessFor(view.at) === to;
     return h('button', {
       className: `who ${isPile(to) ? 'small' : ''} ${guessed ? 'guessed' : ''}`,
       style: { '--c': placeColor(to) },
@@ -14179,15 +14322,15 @@
     const people = memberIds();
     const toCheck = guessGroups().reduce((sum, [, ids]) => sum + ids.length, 0);
     const scan = settings.guessWho ? faceScanStatus() : null;
-    const hint = settings.guessWho && !view.grid && !view.done && !scan ? guessHint(view.at) : '';
+    const toSplit = view.split || view.checking ? [] : groupShotsLeft();
+    const hint = settings.guessWho && !view.split && !view.grid && !view.done && !scan ? guessHint(view.at) : '';
     return h('div', { className: `dock ${people.length > 7 ? 'many' : ''}`, 'data-scroll': 'dock' },
       people.map((id, i) => placeButton(id, MEMBER_KEYS[i], placeName(id))),
       h('button', { className: 'flat add', text: people.length ? '+ Member' : 'Add members', on: { click: () => goTo('stage') } }),
       h('hr'),
-      placeButton(GROUP_PILE, '0', 'Group'),
-      placeButton(SKIP_PILE, 'X', 'Skip'),
-      h('hr'),
-      toCheck > 1 && !view.checking && h('button', { className: 'go check', title: 'See all guesses together, one member at a time', on: { click: () => checkGuesses() } }, `Check ${toCheck} guesses `, key('C')),
+      !view.split && [placeButton(GROUP_PILE, '0', 'Group'), placeButton(SKIP_PILE, 'X', 'Skip'), h('hr')],
+      toSplit.length > 0 && h('button', { className: 'to-split', title: 'Makes a picture of each member out of the group shots, one shot from each burst', on: { click: () => openSplit(toSplit) } }, `Split ${plural(toSplit.length, 'group shot')}`),
+      toCheck > 1 && !view.checking && !view.split && h('button', { className: 'go check', title: 'See all guesses together, one member at a time', on: { click: () => checkGuesses() } }, `Check ${toCheck} guesses `, key('C')),
       scan && h('div', { className: 'sub', text: `Checking faces: ${scan.done}/${scan.total}` }),
       hint && h('div', { className: 'sub', text: hint }),
       toggleRow('Guess members', settings.guessWho, () => { patchSettings({ guessWho: !settings.guessWho }); renderActiveTab(); findFaces(); }, { title: 'After you sort a few pictures, the app suggests a member for the rest. Your pictures stay on this computer. The first time it downloads about 40 MB.' }),
@@ -14206,6 +14349,7 @@
       'aria-pressed': String(view.picked.has(p.id)),
       'aria-label': `Picture ${i + 1}${p.to ? `, ${placeName(p.to)}` : ''}`,
       data: { picture: p.id },
+      className: isCut(session, p.id) ? 'part' : '',
       style: { '--c': placeColor(p.to) },
       on: {
         click: (e) => pickInGrid(p.id, e.shiftKey),
@@ -14249,6 +14393,7 @@
   }
 
   function drawSorted(list) {
+    const toSplit = groupShotsLeft();
     const piles = GRID_FILTERS().slice(2).map(([id, label]) => [id, label, list.filter((p) => p.to === id).length]).filter(([, , n]) => n);
     return h('div', { className: 'shot' }, h('div', { className: 'finish' },
       h('h1', { text: `All ${list.length} sorted` }),
@@ -14258,6 +14403,7 @@
         style: { '--c': placeColor(id) },
         on: { click: () => { showGrid(true); view.filter = id; renderActiveTab(); } },
       }, `${label} ${n}`))),
+      toSplit.length > 0 && h('button', { on: { click: () => openSplit(toSplit) } }, `Split ${plural(toSplit.length, 'group shot')} by member `, key('S')),
       h('button', { className: 'go', on: { click: () => goTo('rate') } }, 'Rate ', key('Enter'))));
   }
 
@@ -14281,7 +14427,8 @@
     }
     const now = list.find((p) => p.id === view.at);
     let middle;
-    if (view.checking) middle = drawChecking(list);
+    if (view.split) middle = drawSplit();
+    else if (view.checking) middle = drawChecking(list);
     else if (view.grid) middle = drawGrid(list);
     else if (view.done) middle = drawSorted(list);
     else {
@@ -14300,11 +14447,11 @@
     }
     const strip = filmStrip(list, {
       current: view.done || view.grid ? '' : view.at,
-      scope: view.done || view.grid ? [...view.picked] : sortScope(),
+      scope: view.split ? [view.at] : view.done || view.grid ? [...view.picked] : sortScope(),
       badge: (p) => (session.stars.includes(p.id) ? '★' : ''),
       faded: true,
-      draggable: true,
-      onPick: (id) => { view.at = id; view.done = false; view.grid = false; view.zoom = false; renderActiveTab(); },
+      draggable: !view.split,
+      onPick: (id) => { view.split = null; view.at = id; view.done = false; view.grid = false; view.zoom = false; renderActiveTab(); },
     });
     strip.addEventListener('contextmenu', (e) => {
       const b = e.target.closest('[data-picture]');
@@ -14322,8 +14469,9 @@
     const people = memberIds().length;
     const range = people > 1 ? `1 to ${Math.min(9, people)}` : '1';
     const undo = ['Z', 'Undo', () => timeTravel(true)];
+    if (view.split) return splitKeys();
     if (view.checking) return [['Enter', `Yes, ${placeName(view.checking)}`, acceptChecked], ['Click', 'Leave one out'], undo, ['Esc', 'Stop checking', stopChecking]];
-    if (view.grid) return [[range, 'Sort selection'], ['Ctrl + A', 'Select all', pickAll], ['Shift + click', 'Select a run'], ['Double click', 'Open'], ['X', 'Skip', () => sortTo(SKIP_PILE)], undo, ['G', 'Back to one', () => showGrid(false)]];
+    if (view.grid) return [[range, 'Sort selection'], ['S', 'Split by member', splitThese], ['Ctrl + A', 'Select all', pickAll], ['Shift + click', 'Select a run'], ['Double click', 'Open'], ['X', 'Skip', () => sortTo(SKIP_PILE)], undo, ['G', 'Back to one', () => showGrid(false)]];
     if (view.done) return [['Enter', 'Rate', () => goTo('rate')], undo, ['G', 'Grid', () => showGrid(true)]];
     const guess = guessFor(view.at) && !(allPictures().find((p) => p.id === view.at) || {}).to;
     return [
@@ -14332,7 +14480,7 @@
       ['Shift', view.burst ? 'One shot only' : 'Whole burst'],
       ['← →', 'Shots'], ['↑ ↓', 'Bursts'],
       ['Space', 'On the card', () => star(view.at)],
-      ['X', 'Skip', () => sortTo(SKIP_PILE)], undo,
+      ['S', 'Split by member', splitThese], ['X', 'Skip', () => sortTo(SKIP_PILE)], undo,
       ['G', 'Grid', () => showGrid(true)], ['F', 'Full screen', () => setFullScreen(true)],
     ].filter(Boolean);
   }
@@ -14344,12 +14492,14 @@
     const letter = (/^Key([A-Z])$/.exec(code) || [])[1];
     const digit = digitOf(code);
     const member = memberIds()[MEMBER_KEYS.indexOf(digit === null ? letter : String(digit))];
+    if (view.split) return splitKey(code, member);
     if (digit === 0) return () => sortTo(GROUP_PILE, event.shiftKey);
     if (member) return () => sortTo(member, event.shiftKey);
     const arrows = view.grid ? {} : { ArrowLeft: () => stepShot(-1), ArrowRight: () => stepShot(1), ArrowUp: () => stepBurst(-1), ArrowDown: () => stepBurst(1), Space: () => !view.done && star(view.at) };
     return arrows[code] || {
       KeyX: () => sortTo(SKIP_PILE, event.shiftKey),
       Backspace: () => sortTo('', event.shiftKey),
+      KeyS: splitThese,
       KeyG: () => showGrid(!view.grid),
       KeyB: () => { view.burst = !view.burst; renderActiveTab(); },
       KeyF: () => setFullScreen(!view.full),
@@ -14357,6 +14507,304 @@
       Enter: () => { if (view.done) goTo('rate'); else acceptGuess(); },
       NumpadEnter: () => { if (view.done) goTo('rate'); else acceptGuess(); },
     }[code];
+  }
+
+  // =========================================================================
+  // App only: Split, a part of Sort. A box around each person in a group picture, and a member for each box.
+  // =========================================================================
+  // view.split: { id, queue, boxes: [{ id, instead, to, x, y, w, h, face, mine }], at, chose, seen, made, busy }
+  // `mine` means you named or moved the box, so guesses leave it alone. `seen` says what the boxes were made from.
+
+  const shapeOf = (id) => (stagePictures.get(id) || {}).shape || 16 / 9;
+
+  function openSplit(ids) {
+    const list = allPictures();
+    const usable = ids.map((id) => (isCut(session, id) ? session.cuts[id].from : id))
+      .filter((id, i, all) => all.indexOf(id) === i && list.some((p) => p.id === id) && urlOf(id));
+    if (!memberIds().length) {
+      showDrawerToast('Add the members first', 'info');
+      return;
+    }
+    if (!usable.length) {
+      showDrawerToast('No group pictures to split', 'info');
+      return;
+    }
+    Object.assign(view, { grid: false, checking: '', done: false, zoom: false });
+    view.picked.clear();
+    view.split = { queue: usable, made: 0 };
+    nextSplit();
+  }
+
+  function nextSplit() {
+    const { queue, made, total = queue.length } = view.split;
+    const [id, ...rest] = queue;
+    if (!id) {
+      stopSplit();
+      return;
+    }
+    view.split = { id, queue: rest, total, made, boxes: [], at: 0, seen: '', busy: false };
+    view.at = id;
+    findFaces();
+    renderActiveTab();
+  }
+
+  function stopSplit() {
+    const { made, busy } = view.split;
+    view.split = null;
+    landAfter([]);
+    renderActiveTab();
+    if (made && !busy) showDrawerToast(`Made ${plural(made, 'picture')} from group shots`, 'info');
+  }
+
+  // Fills in the boxes with what is known by now. Faces can still come in while the picture is on screen.
+  function fillSplit() {
+    const { split } = view;
+    const own = cutsFrom(session, split.id);
+    const found = looks.get(split.id);
+    if (!split.seen && own.length) {
+      const list = allPictures();
+      split.boxes = own.map((id) => {
+        const [x, y, w, h] = session.cuts[id].box;
+        const [face] = session.faces[id] || [];
+        return {
+          id, to: (list.find((p) => p.id === id) || {}).to || '', x, y, w, h, mine: true,
+          face: face && { x: x + face[0] * w, y: y + face[1] * h, h: face[2] * h },
+        };
+      }).sort((a, b) => a.x - b.x);
+      split.seen = 'cuts';
+    } else if (found && !['looks', 'cuts'].includes(split.seen) && !split.boxes.some((b) => b.mine)) {
+      split.boxes = peopleIn(found, shapeOf(split.id));
+      split.seen = 'looks';
+    } else if (!split.seen && !found && !split.boxes.length && ((session.faces || {})[split.id] || []).length) {
+      split.boxes = peopleIn(session.faces[split.id].map(([x, y, h]) => ({ x, y, h })), shapeOf(split.id));
+      split.seen = 'places';
+    }
+    if (split.seen !== 'looks' || !settings.guessWho) return;
+    const open = split.boxes.filter((b) => !b.mine);
+    const examples = memberExamples(allPictures(), looks, sessionBankForGuessing());
+    const taken = split.boxes.filter((b) => b.mine && b.to).map((b) => b.to);
+    nameFaces(open.map((b) => b.face || {}), examples, faceLimitFor(settings.guessLimit), taken).forEach((to, i) => { open[i].to = to; });
+    // Starts on the first person who still needs a name, until you pick a box yourself
+    if (!split.chose) split.at = Math.max(0, split.boxes.findIndex((b) => !b.to));
+  }
+
+  // The number keys. Then it goes on to the next person without a name.
+  function nameBox(to) {
+    const { split } = view;
+    if (split.busy) return;
+    const box = split.boxes[split.at];
+    if (!box) {
+      showDrawerToast('Click or draw around someone first', 'info');
+      return;
+    }
+    for (const other of split.boxes) if (other !== box && other.to === to) Object.assign(other, { to: '', mine: true });
+    Object.assign(box, { to, mine: true });
+    split.chose = true;
+    const after = [...split.boxes.keys()].map((i) => (split.at + 1 + i) % split.boxes.length);
+    split.at = after.find((i) => !split.boxes[i].to) ?? split.at;
+    renderActiveTab();
+  }
+
+  function dropBox() {
+    const { split } = view;
+    if (!split.boxes.length) return;
+    split.boxes.splice(split.at, 1);
+    split.chose = true;
+    // From here on the boxes are yours, so a face that comes in late doesn't bring it back
+    if (!split.boxes.length) split.seen = 'cuts';
+    for (const b of split.boxes) if (b.to) b.mine = true;
+    split.at = clamp(split.at, 0, Math.max(0, split.boxes.length - 1));
+    renderActiveTab();
+  }
+
+  function stepBox(by) {
+    const { split } = view;
+    split.chose = true;
+    if (split.boxes.length) split.at = (split.at + by + split.boxes.length) % split.boxes.length;
+    renderActiveTab();
+  }
+
+  async function cutPicture(image, box) {
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(box.w * image.width));
+    canvas.height = Math.max(1, Math.round(box.h * image.height));
+    canvas.getContext('2d').drawImage(image, Math.round(box.x * image.width), Math.round(box.y * image.height), canvas.width, canvas.height, 0, 0, canvas.width, canvas.height);
+    return canvasToBlob(canvas, 'image/jpeg', 0.95);
+  }
+
+  // Saves the pictures first and then changes the stage, so it never points at one that failed to save
+  async function acceptSplit() {
+    const { split } = view;
+    if (split.busy) return;
+    const named = split.boxes.filter((b) => b.to && session.members[b.to]);
+    if (!named.length && !cutsFrom(session, split.id).length) {
+      showDrawerToast('Name someone first, or press S to pass this one', 'info');
+      return;
+    }
+    split.busy = true;
+    const stage = session;
+    try {
+      const source = await SessionStore.getFrame(split.id);
+      const image = await createImageBitmap(stagePictures.get(split.id).blob);
+      const parts = [];
+      const fresh = [];
+      try {
+        for (const box of named) {
+          const face = faceInBox(box.face, box);
+          if (box.id) {
+            parts.push({ id: box.id, to: box.to, box });
+            continue;
+          }
+          const id = genId('c');
+          const blob = await cutPicture(image, box);
+          const { width, height, thumbBlob } = await blobToThumbAndDims(blob);
+          const { info = null, videoId = stage.videoId, time = 0 } = source || {};
+          await SessionStore.putFrameAndThumb({
+            id, schemaVersion: SCHEMA_VERSION, videoId, time, width, height, blob, createdAt: Date.now(),
+            info: { ...info, member: placeName(box.to) },
+          }, thumbBlob);
+          fresh.push({ id, time, blob, thumbBlob, shape: width / height });
+          parts.push({ id, to: box.to, box, face, instead: box.instead });
+        }
+      } finally {
+        image.close();
+      }
+      if (session !== stage) return; // Another stage was opened. The pictures are in All pictures.
+      for (const { id, time, blob, thumbBlob, shape } of fresh) {
+        const url = makeObjectUrl(blob);
+        stagePictures.set(id, { time, url, thumb: thumbBlob ? makeObjectUrl(thumbBlob) : url, blob, shape, missing: false });
+      }
+      const list = allPictures();
+      const { burst } = list.find((p) => p.id === split.id) || {};
+      if (burst === undefined) return;
+      const rest = view.burst ? list.filter((p) => p.burst === burst).map((p) => p.id) : [];
+      if (blurry.has(split.id)) for (const { id } of fresh) blurry.add(id);
+      edit(`splitting into ${plural(named.length, 'member')}`, (s) => putCuts(s, split.id, parts, rest, pictureContext));
+      split.made += fresh.length;
+      if (view.split === split) nextSplit();
+      else {
+        // You stopped while they were being made
+        if (isStageScreen(activeTab)) renderActiveTab();
+        showDrawerToast(`Made ${plural(split.made, 'picture')} from group shots`, 'info');
+      }
+    } catch (err) {
+      logStatus(`Could not split this picture: ${err.message}`, 'err');
+    } finally {
+      split.busy = false;
+    }
+  }
+
+  // Drag a box to move it, its corner to size it, or an empty place to draw a new one. A click there adds one too.
+  function wireSplit(layer) {
+    const { split } = view;
+    layer.addEventListener('pointerdown', (e) => {
+      if (e.button || split.busy) return;
+      e.preventDefault();
+      split.chose = true;
+      const area = layer.getBoundingClientRect();
+      const at = (ev) => ({ x: clamp((ev.clientX - area.left) / area.width, 0, 1), y: clamp((ev.clientY - area.top) / area.height, 0, 1) });
+      const from = at(e);
+      const node = e.target.closest('.cut');
+      const sizing = e.target.classList.contains('grip');
+      let box = node && split.boxes[Number(node.dataset.box)];
+      const was = box && { ...box };
+      if (box) split.at = Number(node.dataset.box);
+      let moved = false;
+      let drawn = node;
+      const put = (next) => {
+        // A cut that changes shape is a new picture
+        Object.assign(box, tidyBox(next), { mine: true, id: '', instead: box.id || box.instead });
+        for (const [name, value] of Object.entries(boxStyle(box))) drawn.style.setProperty(name, value);
+      };
+      const move = (ev) => {
+        const to = at(ev);
+        const [dx, dy] = [to.x - from.x, to.y - from.y];
+        if (!moved && Math.hypot(dx * area.width, dy * area.height) < 5) return;
+        moved = true;
+        if (!box) {
+          box = { to: '', x: from.x, y: from.y, w: CUT_LEAST, h: CUT_LEAST };
+          split.at = split.boxes.push(box) - 1;
+          drawn = h('div', { className: 'cut now' });
+          layer.append(drawn);
+        }
+        if (!was) put({ x: Math.min(from.x, to.x), y: Math.min(from.y, to.y), w: Math.abs(dx), h: Math.abs(dy) });
+        else if (sizing) put({ ...was, w: Math.min(1 - was.x, was.w + dx), h: Math.min(1 - was.y, was.h + dy) });
+        else put({ ...was, x: was.x + dx, y: was.y + dy });
+      };
+      const stop = (ev) => {
+        window.removeEventListener('pointermove', move);
+        window.removeEventListener('pointerup', stop);
+        window.removeEventListener('pointercancel', stop);
+        dragging = false;
+        if (view.split !== split) return;
+        if (!box && ev.type === 'pointerup') {
+          // About as big as the others, with the click on the chest
+          const [like] = [...split.boxes].sort((a, b) => b.h - a.h);
+          const [w, tall] = like ? [like.w, like.h] : [0.55 / shapeOf(split.id), 0.9];
+          split.at = split.boxes.push({ to: '', mine: true, ...tidyBox({ x: from.x - w / 2, y: from.y - tall * 0.3, w, h: tall }) }) - 1;
+        }
+        renderActiveTab();
+      };
+      dragging = true; // Guesses that come in now wait
+      window.addEventListener('pointermove', move);
+      window.addEventListener('pointerup', stop);
+      window.addEventListener('pointercancel', stop);
+    });
+  }
+
+  const boxStyle = (b) => ({ left: `${b.x * 100}%`, top: `${b.y * 100}%`, width: `${b.w * 100}%`, height: `${b.h * 100}%` });
+
+  function drawSplit() {
+    fillSplit();
+    const { split } = view;
+    const layer = h('div', { className: 'cuts', style: { '--shape': shapeOf(split.id) } },
+      bigPicture(split.id),
+      split.boxes.map((b, i) => h('div', {
+        className: `cut ${i === split.at ? 'now' : ''} ${b.to ? 'named' : ''}`,
+        data: { box: i },
+        style: { ...boxStyle(b), '--c': b.to ? placeColor(b.to) : '#ffffff' },
+      }, h('b', { text: b.to ? placeName(b.to) : 'Who?' }), h('i', { className: 'grip' }))));
+    wireSplit(layer);
+    const looking = settings.guessWho && !facesFailed && !looks.has(split.id) && split.seen !== 'cuts';
+    const named = split.boxes.filter((b) => b.to).length;
+    const at = split.total - split.queue.length;
+    const what = looking ? 'Looking for people…'
+      : !split.boxes.length ? 'Nobody found. Click each person, or draw a box around them'
+        : `${named} of ${split.boxes.length} named. Boxes without a name are left out`;
+    return h('div', { className: 'gbox splitting' },
+      h('div', { className: 'row gbar' },
+        h('h2', { text: 'Who is where?' }),
+        h('span', { className: 'sub', role: 'status', text: what }),
+        split.total > 1 && h('span', { className: 'sub', text: `Group shot ${at} of ${split.total}` }),
+        h('button', { className: 'go push', on: { click: acceptSplit } }, named ? `Make ${plural(named, 'picture')} ` : 'Done ', key('Enter')),
+        h('button', { className: 'flat', on: { click: stopSplit } }, 'Stop ', key('Esc'))),
+      h('div', { className: 'shot' }, layer));
+  }
+
+  function splitKeys() {
+    const people = memberIds().length;
+    return [
+      ['Enter', 'Make the pictures', acceptSplit], [people > 1 ? `1 to ${Math.min(9, people)}` : '1', 'Name the white box'],
+      ['← →', 'Other boxes'], ['X', 'Remove the box', dropBox], ['Click', 'Add someone'], ['Drag', 'Move or draw a box'],
+      ['S', 'Pass this one', nextSplit], ['Esc', 'Stop', stopSplit],
+    ];
+  }
+
+  function splitKey(code, member) {
+    if (view.split.busy) return () => {};
+    if (member) return () => nameBox(member);
+    return {
+      Enter: acceptSplit, NumpadEnter: acceptSplit, ArrowLeft: () => stepBox(-1), ArrowRight: () => stepBox(1),
+      KeyX: dropBox, Backspace: dropBox, Delete: dropBox, KeyS: nextSplit,
+    }[code] || null;
+  }
+
+  const groupShotsLeft = () => (memberIds().length ? groupShotsToSplit(session, allPictures(), isBlurryPicture) : []);
+
+  // The picture on screen, or the selected ones in the grid
+  function splitThese() {
+    if (view.grid) openSplit(sortScope());
+    else openSplit(view.done ? groupShotsLeft() : [view.at]);
   }
 
   // =========================================================================
@@ -14486,7 +14934,7 @@
     const board = h('div', { className: 'board' }, people.map((id) => {
       const x = session.members[id];
       return h('button', { 'aria-current': id === view.who ? 'true' : null, on: { click: () => showPerson(id) } },
-        x.frameId ? h('img', { alt: '', src: thumbOf(x.frameId), style: cropStyle(pictureCrop(session, x.frameId, list), 52 / 34) }) : h('span', { className: 'noimg' }),
+        x.frameId ? h('img', { alt: '', src: thumbOf(x.frameId), style: cropStyle(pictureCrop(session, x.frameId, list), 52 / 34, shapeOf(x.frameId)) }) : h('span', { className: 'noimg' }),
         h('span', {}, h('b', { text: x.name }), ' ', h('span', { className: 'sub', text: `${list.filter((p) => p.to === id).length}${x.favorite ? ' ♥' : ''}` })),
         h('span', { className: 's', text: scoreText(x), style: { color: placeColor(id) } }));
     }));
@@ -14552,7 +15000,7 @@
         at !== 0 && view.look !== 'all' && h('button', { on: { click: () => star(id, true) } }, 'Make main ', single && key('M')));
       if (single) return stageBox(id, { extras: [acts, blurry.has(id) && h('span', { className: 'shots', text: 'Blurry' })] });
       if (view.look === 'two') {
-        return h('div', { className: 'shot' }, h('img', { alt: `Picture of ${m.name}`, src: urlOf(id), style: cropStyle(pictureCrop(session, id, own), 0.9) }), acts);
+        return h('div', { className: 'shot' }, h('img', { alt: `Picture of ${m.name}`, src: urlOf(id), style: cropStyle(pictureCrop(session, id, own), 0.9, shapeOf(id)) }), acts);
       }
       return h('div', { className: 'shot', on: { click: () => { view.shot = id; view.look = 'one'; renderActiveTab(); } } }, h('img', { alt: `Picture of ${m.name}`, src: urlOf(id) }), acts);
     };
@@ -16291,7 +16739,7 @@
     return h('div', { className: 'swap', 'data-scroll': `swap-${place}` }, list.map((p) => {
       const at = isOn(p.id);
       const b = h('button', { className: `${at ? 'on' : ''} ${isNow(p.id) ? 'cur' : ''}`, 'aria-label': at ? `Picture ${at} on the card. Trade places` : 'Use this picture' },
-        h('img', { alt: '', draggable: 'false', src: thumbOf(p.id), style: cropStyle(pictureCrop(session, p.id, list), 4 / 3) }), at > 0 && h('i', { text: at }));
+        h('img', { alt: '', draggable: 'false', src: thumbOf(p.id), style: cropStyle(pictureCrop(session, p.id, list), 4 / 3, shapeOf(p.id)) }), at > 0 && h('i', { text: at }));
       return draggable(b, {
         tap: () => onPick(p.id),
         begin: () => (place in session.members || place === GROUP_PILE ? startReplace(p.id, place) : null),
@@ -16867,7 +17315,7 @@
       name.addEventListener('input', () => edit(`renaming ${m.name}`, () => { m.name = name.value; }, `name:${id}`));
       return h('div', { className: 'person', style: { '--c': placeColor(id) } },
         key(MEMBER_KEYS[i] || ''),
-        m.frameId ? h('img', { alt: '', src: thumbOf(m.frameId), style: cropStyle(m.crop, 1) }) : h('span', { className: 'noimg' }),
+        m.frameId ? h('img', { alt: '', src: thumbOf(m.frameId), style: cropStyle(pictureCrop(session, m.frameId, allPictures()), 1, shapeOf(m.frameId)) }) : h('span', { className: 'noimg' }),
         name,
         h('span', { className: 'sub', text: `${plural(count(id), 'picture')}${scoreText(m) ? `, ${scoreText(m)}` : ''}` }),
         h('button', { className: 'flat', text: '↑', 'aria-label': `Move ${m.name} up`, disabled: i === 0, on: { click: () => moveMember(id, -1) } }),
