@@ -5,7 +5,7 @@
   // =========================================================================
   // 1. Config & Seed Data (Pure)
   // =========================================================================
-  const SCRIPT_VERSION = '4.4.0'; // Shown in the panel; keep in step with @version
+  const SCRIPT_VERSION = '4.4.1'; // Shown in the panel; keep in step with @version
   const IN_APP = true; // The Fit Rater app is built from this file, with this set to true
   const SCHEMA_VERSION = 1;
   const DB_NAME = 'kpop-fit-rater';
@@ -3131,6 +3131,14 @@
     }
     for (const p of mixed) out.set(p.to, [...(out.get(p.to) || []), ownFace(looks.get(p.id), out.get(p.to)).d]);
     return out;
+  }
+
+  // Saved faces without the ones that came from these pictures. Where those belong is up to how they are sorted now,
+  // so a picture that was moved to someone else takes its face along.
+  const ONE_PICTURE_GAP = 0.002; // Two finds of one face in one picture differ less than this
+  function withoutFacesOf(saved, looks) {
+    const here = [...looks.values()].flat().map((f) => f.d);
+    return saved.filter((d) => isFaceDescriptor(d) && !here.some((x) => faceGap(d, x) < ONE_PICTURE_GAP));
   }
 
   // Merges single-face examples from the current stage into a per-group bank, skipping near-duplicates.
@@ -10838,11 +10846,13 @@
   let findingFaces = false;
   let facesFailed = false;
   let refused = new Set(); // `picture member` pairs you said no to
-  let stageFaceBank = {}; // Normalized member name -> saved 128-d face descriptors for the current group
+  let stageFaceBank = {}; // Normalized member name -> saved 128-d face descriptors for the current group, as they were read
   let stageFaceBankFor = '';
   let loadingFaceBankFor = '';
   let bankEpoch = 0;
   let bankSaveTimer = null;
+  let saveBankNow = null; // What the timer runs
+  let sortedBefore = new Map(); // Where each picture was when the stage was opened
   let forgottenHere = new Set(); // `group member` or `group` whose faces you erased, so the open stage doesn't save them again
 
   // Separate local-only IndexedDB database so cross-stage face memory never bumps the main DB schema
@@ -10954,7 +10964,8 @@
         seen.add(k);
         for (const d of stageFaceBank[k]) combined.push(d);
       }
-      if (combined.length) out[id] = combined.slice(-MAX_SAVED_FACES);
+      const others = withoutFacesOf(combined, looks);
+      if (others.length) out[id] = others.slice(-MAX_SAVED_FACES);
     }
     return out;
   }
@@ -10976,21 +10987,24 @@
       if (k && !forgottenHere.has(`${groupId} ${k}`)) idToName[id] = k;
     }
     const mergedById = mergeFaceBank(sessionBankForGuessing(), list, looks);
-    let hasAny = false;
     for (const [id, desc] of Object.entries(mergedById)) {
       const k = idToName[id];
-      if (!k || !desc.length) continue;
-      byName[k] = desc;
-      hasAny = true;
+      if (k && desc.length) byName[k] = desc;
     }
-    if (!hasAny) return;
-    stageFaceBank = { ...stageFaceBank, ...byName };
-    const snapshot = { ...stageFaceBank };
+    // Worked out from the faces as they were read, so sorting something wrong for a moment leaves no trace
+    const snapshot = {};
+    for (const [k, saved] of Object.entries(stageFaceBank)) {
+      const others = Array.isArray(saved) ? withoutFacesOf(saved, looks) : [];
+      if (others.length) snapshot[k] = others;
+    }
+    Object.assign(snapshot, byName);
     if (bankSaveTimer !== null) cancelTimer(bankSaveTimer);
-    bankSaveTimer = trackTimeout(() => {
+    saveBankNow = () => {
       bankSaveTimer = null;
-      FaceBank.save(groupId, snapshot).catch(() => {});
-    }, 600);
+      const saving = Object.keys(snapshot).length ? FaceBank.save(groupId, snapshot) : FaceBank.remove(groupId);
+      saving.catch(() => {});
+    };
+    bankSaveTimer = trackTimeout(saveBankNow, 600);
   }
 
   async function ensureFaceBank() {
@@ -11174,10 +11188,21 @@
     forgottenHere = new Set();
     stageFaceBank = {};
     stageFaceBankFor = '';
+    sortedBefore = new Map();
     if (bankSaveTimer !== null) {
       cancelTimer(bankSaveTimer);
-      bankSaveTimer = null;
+      saveBankNow();
     }
+  }
+
+  // Pictures of a finished stage that moved away from a member. Their faces may be saved for that member,
+  // so they are looked at even though there is nothing left to guess.
+  function movedPictures(list) {
+    if (!settings.rememberFaces) return [];
+    for (const p of list) if (!sortedBefore.has(p.id)) sortedBefore.set(p.id, p.to);
+    const wasMember = (to) => Boolean(to) && !isPile(to);
+    return list.filter((p) => wasMember(sortedBefore.get(p.id)) && sortedBefore.get(p.id) !== p.to
+      && !looks.has(p.id) && !isCut(session, p.id) && (stagePictures.get(p.id) || {}).blob);
   }
 
   function askFaceWorker(id, image) {
@@ -11203,7 +11228,7 @@
     const at = Math.max(0, list.findIndex((p) => p.id === view.at));
     // Splitting needs the group pictures, and a few of each member to compare with
     const first = !view.split ? [] : [view.split.id, ...memberIds().flatMap((id) => list.filter((p) => p.to === id && !isCut(session, p.id)).slice(0, 4).map((p) => p.id)), ...view.split.queue];
-    const wanted = new Set(first);
+    const wanted = new Set([...first, ...movedPictures(list).map((p) => p.id)]);
     const byId = new Map(list.map((p) => [p.id, p]));
     return [...new Set([...first.map((id) => byId.get(id)).filter(Boolean), ...list.slice(at), ...list.slice(0, at)])]
       .filter((p) => !looks.has(p.id) && !isCut(session, p.id) && (guessing || !saved[p.id] || wanted.has(p.id)) && (stagePictures.get(p.id) || {}).blob)
@@ -11266,8 +11291,10 @@
 
   // Works the guesses out again when pictures were sorted or looked at. Returns whether anything changed.
   function refreshGuesses() {
-    if (!session || !settings.guessWho || (!looks.size && !guesses.size)) return false;
+    if (!session || !settings.guessWho) return false;
     const list = allPictures();
+    if (!findingFaces && movedPictures(list).length) findFaces();
+    if (!looks.size && !guesses.size) return false;
     const bank = sessionBankForGuessing();
     const bankCount = Object.values(bank).reduce((sum, items) => sum + items.length, 0);
     const now = `${session.videoId} ${settings.guessLimit} ${Boolean(settings.rememberFaces)} ${bankCount} ${looks.size} ${refused.size} ${list.map((p) => `${p.id}:${p.to}`).join()}`;
