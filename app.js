@@ -5,7 +5,7 @@
   // =========================================================================
   // 1. Config & Seed Data (Pure)
   // =========================================================================
-  const SCRIPT_VERSION = '4.4.1'; // Shown in the panel; keep in step with @version
+  const SCRIPT_VERSION = '4.5.0'; // Shown in the panel; keep in step with @version
   const IN_APP = true; // The Fit Rater app is built from this file, with this set to true
   const SCHEMA_VERSION = 1;
   const DB_NAME = 'kpop-fit-rater';
@@ -2176,6 +2176,73 @@
     };
   }
 
+  function computeTagScoreCorrelation(sessions, groupFilter) {
+    const filtered = Array.isArray(sessions)
+      ? sessions.filter((s) => s && (!groupFilter || s.groupId === groupFilter))
+      : [];
+    let totalSum = 0;
+    let totalCount = 0;
+    const byTag = new Map();
+    for (const s of filtered) {
+      const members = Object.values((s && s.members) || {});
+      for (const m of members) {
+        if (!m || typeof m.score !== 'number' || !Number.isFinite(m.score)) continue;
+        totalSum += m.score;
+        totalCount++;
+        const tags = Array.isArray(m.tags) ? [...new Set(m.tags.map((t) => String(t || '').trim()).filter(Boolean))] : [];
+        for (const tag of tags) {
+          const entry = byTag.get(tag) || { tag, count: 0, sum: 0 };
+          entry.count++;
+          entry.sum += m.score;
+          byTag.set(tag, entry);
+        }
+      }
+    }
+    const overallAvg = totalCount > 0 ? totalSum / totalCount : null;
+    const tags = overallAvg === null ? [] : [...byTag.values()]
+      .filter((t) => t.count >= 2)
+      .map((t) => {
+        const avg = t.sum / t.count;
+        return { tag: t.tag, count: t.count, avg, delta: avg - overallAvg };
+      })
+      .sort((a, b) => b.delta - a.delta || b.count - a.count || a.tag.localeCompare(b.tag));
+    return { overallAvg, tags };
+  }
+
+  // Settles a tie between two members and returns the changed scores. The winner goes up when the next
+  // score is free. Otherwise the loser goes down, so picking never runs in circles at the top.
+  function settleTie(scores, winnerId, loserId) {
+    const score = scores[winnerId];
+    const taken = (value) => Object.values(scores).includes(value);
+    if (score < 10 && !taken(score + 0.5)) return { [winnerId]: score + 0.5 };
+    if (score > 1) return { [loserId]: score - 0.5 };
+    // At the very bottom, the winner and everyone right above move up together
+    const changed = { [winnerId]: score + 0.5 };
+    for (let at = score + 0.5; at < 10 && taken(at); at += 0.5) {
+      for (const [id, value] of Object.entries(scores)) if (value === at) changed[id] = at + 0.5;
+    }
+    return changed;
+  }
+
+  function computeMemberTrend(sessions, memberName, groupFilter) {
+    const target = String(memberName || '').trim().toLowerCase();
+    if (!target || !Array.isArray(sessions)) return [];
+    const points = [];
+    for (const s of sessions) {
+      if (!s || (groupFilter && s.groupId !== groupFilter)) continue;
+      const members = Object.values(s.members || {});
+      const match = members.find((m) => m && String(m.name || '').trim().toLowerCase() === target && typeof m.score === 'number' && Number.isFinite(m.score));
+      if (!match) continue;
+      const date = (s.meta && s.meta.date) || '';
+      const song = (s.meta && s.meta.song) || s.videoId || '';
+      const stamp = date || String(s.updatedAt || s.createdAt || '');
+      points.push({ date, song, score: match.score, sortKey: stamp });
+    }
+    return points
+      .sort((a, b) => String(a.sortKey).localeCompare(String(b.sortKey)))
+      .map(({ date, song, score }) => ({ date, song, score }));
+  }
+
   function buildTextSummary(sess, groupName, opts) {
     if (!sess) return '';
     const s = opts || {};
@@ -2202,6 +2269,35 @@
       lines.push(footer);
     }
     return lines.join('\n');
+  }
+
+  const DEFAULT_CAPTION_TEMPLATE = '{group} — {song} ({show} {date}) | Avg {avg} · MVP: {mvp} {handle} {hashtags}';
+
+  function formatPostCaption(sess, groupName, opts, template = DEFAULT_CAPTION_TEMPLATE) {
+    if (!sess) return '';
+    const s = opts || {};
+    const ordered = (sess.order || []).map((id) => sess.members && sess.members[id]).filter(Boolean);
+    const stats = computeSessionRatings(ordered);
+    const meta = sess.meta || {};
+    const slug = (v) => String(v || '').replace(/[^a-zA-Z0-9]+/g, '').toLowerCase();
+    const tags = [slug(groupName), slug(meta.song), 'kpop', 'kpopfits'].filter(Boolean).map((t) => `#${t}`);
+    const values = {
+      group: String(groupName || '').trim(),
+      song: String(meta.song || '').trim(),
+      show: String(meta.show || '').trim(),
+      date: String(meta.date || '').trim(),
+      avg: stats.average !== null ? stats.average.toFixed(1) : '—',
+      mvp: stats.mvpNames.length ? stats.mvpNames.join(', ') : '—',
+      handle: s.handle ? `@${String(s.handle).replace(/^@/, '').trim()}` : '',
+      hashtags: [...new Set(tags)].join(' '),
+    };
+    return String(template || DEFAULT_CAPTION_TEMPLATE)
+      .replace(/\{(\w+)\}/g, (_, k) => (Object.prototype.hasOwnProperty.call(values, k) ? values[k] : ''))
+      .replace(/\(\s*\)/g, '')
+      .replace(/\s{2,}/g, ' ')
+      .replace(/\( | \)/g, (gap) => gap.trim())
+      .replace(/^ ?— /, '')
+      .trim();
   }
 
   function normalizeEraBadge(val) {
@@ -2623,8 +2719,14 @@
       out.sorted.push({ frameId, time: times.get(frameId) || 0, to: homes.get(frameId) });
       if (theirs.crops[frameId]) out.crops[frameId] = theirs.crops[frameId];
       if (theirs.originals[frameId]) out.originals[frameId] = theirs.originals[frameId];
-      if (theirs.faces && theirs.faces[frameId]) out.faces[frameId] = theirs.faces[frameId];
-      if (theirs.cuts[frameId]) out.cuts[frameId] = theirs.cuts[frameId];
+      if (theirs.faces && theirs.faces[frameId]) {
+        out.faces = out.faces && typeof out.faces === 'object' ? out.faces : {};
+        out.faces[frameId] = theirs.faces[frameId];
+      }
+      if (theirs.cuts && theirs.cuts[frameId]) {
+        out.cuts = out.cuts && typeof out.cuts === 'object' ? out.cuts : {};
+        out.cuts[frameId] = theirs.cuts[frameId];
+      }
       if (theirs.softness && Object.prototype.hasOwnProperty.call(theirs.softness, frameId)) {
         out.softness = out.softness && typeof out.softness === 'object' ? out.softness : {};
         out.softness[frameId] = theirs.softness[frameId];
@@ -3203,6 +3305,49 @@
       if (!p.to && best && !(own && own.to === GROUP_PILE) && !refused.has(`${p.id} ${best.to}`)) guesses.set(p.id, best);
     }
     return guesses;
+  }
+
+  // Confident non-pile guesses whose face gap is well below the general match limit
+  const CONFIDENT_GAP = 0.36;
+  function confidentGuesses(guesses, maxGap = CONFIDENT_GAP) {
+    if (!guesses || typeof guesses.entries !== 'function') return [];
+    const out = [];
+    for (const [id, g] of guesses.entries()) {
+      if (g && g.to && !isPile(g.to) && Number.isFinite(g.gap) && g.gap < maxGap) out.push([id, g.to]);
+    }
+    return out;
+  }
+
+  // Groups unassigned single-face pictures by cosine similarity so new members can be named in bulk
+  function clusterFaces(list, looks, limit = 0.45) {
+    if (!Array.isArray(list) || !looks || typeof looks.get !== 'function') return [];
+    const solo = [];
+    for (const p of list) {
+      if (!p || p.to) continue;
+      const faces = looks.get(p.id);
+      if (Array.isArray(faces) && faces.length === 1 && faces[0] && isFaceDescriptor(faces[0].d)) {
+        solo.push({ id: p.id, d: faces[0].d });
+      }
+    }
+    const clusters = [];
+    for (const item of solo) {
+      let best = null;
+      let bestGap = limit;
+      for (const c of clusters) {
+        const gap = Math.min(...c.samples.map((d) => faceGap(item.d, d)));
+        if (gap < bestGap) {
+          bestGap = gap;
+          best = c;
+        }
+      }
+      if (best) {
+        best.ids.push(item.id);
+        if (best.samples.length < 4) best.samples.push(item.d);
+      } else {
+        clusters.push({ ids: [item.id], samples: [item.d] });
+      }
+    }
+    return clusters.map((c) => c.ids).filter((ids) => ids.length >= 2).sort((a, b) => b.length - a.length);
   }
 
   // What is saved with the stage, so crops and cards know where people are
@@ -5522,6 +5667,81 @@
     return btn;
   }
 
+  const RANGE_STORE_PREFIX = 'kfr-range:';
+  function loadCaptureRange(videoId) {
+    if (!videoId || typeof sessionStorage === 'undefined') return { inSec: null, outSec: null };
+    try {
+      const raw = sessionStorage.getItem(`${RANGE_STORE_PREFIX}${videoId}`);
+      if (!raw) return { inSec: null, outSec: null };
+      const parsed = JSON.parse(raw);
+      return {
+        inSec: parsed && Number.isFinite(parsed.inSec) && parsed.inSec >= 0 ? parsed.inSec : null,
+        outSec: parsed && Number.isFinite(parsed.outSec) && parsed.outSec >= 0 ? parsed.outSec : null,
+      };
+    } catch (_) {
+      return { inSec: null, outSec: null };
+    }
+  }
+
+  function saveCaptureRange(videoId, range) {
+    if (!videoId || typeof sessionStorage === 'undefined') return;
+    try {
+      if (!range || (range.inSec === null && range.outSec === null)) {
+        sessionStorage.removeItem(`${RANGE_STORE_PREFIX}${videoId}`);
+      } else {
+        sessionStorage.setItem(`${RANGE_STORE_PREFIX}${videoId}`, JSON.stringify(range));
+      }
+    } catch (_) {}
+  }
+
+  function setRangeMark(which) {
+    const pageId = currentPageVideoId();
+    const video = getVideoElement();
+    if (!pageId || !video || !Number.isFinite(video.currentTime)) return;
+    const cur = loadCaptureRange(pageId);
+    const t = Math.max(0, Math.round(video.currentTime * 10) / 10);
+    if (which === 'in') {
+      cur.inSec = t;
+      if (cur.outSec !== null && cur.outSec <= t) cur.outSec = null;
+    } else {
+      cur.outSec = t;
+      if (cur.inSec !== null && cur.inSec >= t) cur.inSec = null;
+    }
+    saveCaptureRange(pageId, cur);
+    logStatus(`Capture range ${which.toUpperCase()} set to ${formatTime(t)}.`, 'ok');
+    renderActiveTab();
+  }
+
+  function clearCaptureRange(videoId) {
+    saveCaptureRange(videoId, null);
+    logStatus('Cleared capture In/Out range.', 'info');
+    renderActiveTab();
+  }
+
+  function stageRangeRow() {
+    const pageId = currentPageVideoId();
+    const range = loadCaptureRange(pageId);
+    const row = el('div', 'row');
+    row.style.gap = '6px';
+    row.style.marginTop = '6px';
+    const inBtn = el('button', 'btn sm', range.inSec !== null ? `In ${formatTime(range.inSec)}` : 'Set In');
+    inBtn.type = 'button';
+    inBtn.title = 'Mark the start timestamp for Whole stage capture (saved across refresh)';
+    inBtn.addEventListener('click', () => setRangeMark('in'));
+    const outBtn = el('button', 'btn sm', range.outSec !== null ? `Out ${formatTime(range.outSec)}` : 'Set Out');
+    outBtn.type = 'button';
+    outBtn.title = 'Mark the end timestamp for Whole stage capture (saved across refresh)';
+    outBtn.addEventListener('click', () => setRangeMark('out'));
+    row.append(inBtn, outBtn);
+    if (range.inSec !== null || range.outSec !== null) {
+      const clearBtn = el('button', 'btn sm', 'Clear range');
+      clearBtn.type = 'button';
+      clearBtn.addEventListener('click', () => clearCaptureRange(pageId));
+      row.appendChild(clearBtn);
+    }
+    return row;
+  }
+
   // YouTube plays ads in the same player, and moving around in one would only skip through the ad
   async function waitOutAd(run) {
     if (!isAdShowing()) return;
@@ -5630,7 +5850,10 @@
       if (!going()) throw new Error(run.stop ? 'you stopped it.' : 'another video was opened.');
       if (!video || !Number.isFinite(video.duration)) throw new Error('this needs a finished video that has loaded, not a live one.');
       start = video.currentTime;
-      const { step, times } = stageMoments(settings.stageFrom === 'here' ? start : 0, video.duration, settings.stageEvery);
+      const range = loadCaptureRange(pageId);
+      const fromSec = range.inSec !== null ? clamp(range.inSec, 0, video.duration) : (settings.stageFrom === 'here' ? start : 0);
+      const endSec = range.outSec !== null && range.outSec > fromSec ? Math.min(video.duration, range.outSec + 1) : video.duration; // stageMoments leaves out the last second
+      const { step, times } = stageMoments(fromSec, endSec, settings.stageEvery);
       const moments = momentsLeft(times, step, session.staging.map((x) => x.time));
       nothingLeft = moments.length === 0;
       run.total = moments.length;
@@ -7158,6 +7381,16 @@
     .cut.now { opacity: 1; z-index: 1; box-shadow: 0 0 0 2px var(--c, #ffffff), 0 0 0 5px #ffffff; }
     .cut b { position: absolute; left: 0; top: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 3px 8px; border-radius: 3px 0 6px; background: var(--c, #ffffff); color: #161616; font-size: 14px; font-weight: 600; }
     .cut .grip { position: absolute; right: -4px; bottom: -4px; width: 20px; height: 20px; cursor: nwse-resize; background: linear-gradient(135deg, transparent 50%, var(--c, #ffffff) 50%); }
+    .cut .res { position: absolute; left: 0; bottom: 0; padding: 1px 6px; border-radius: 0 4px 0 3px; background: rgba(0, 0, 0, 0.7); color: #e5e5e5; font-size: 11px; font-variant-numeric: tabular-nums; pointer-events: none; }
+    .cut .res.low { background: rgba(180, 83, 9, 0.9); color: #fff7ed; font-weight: 600; }
+    .safe-zone { position: absolute; pointer-events: none; border: 1.5px dashed rgba(251, 191, 36, 0.85); border-radius: 6px; z-index: 4; }
+    .safe-zone.is-feed { inset: 4%; }
+    .safe-zone.is-story { top: 14%; bottom: 20%; left: 6%; right: 6%; }
+    .duel { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; padding: 12px; min-height: 0; }
+    .fr .duel .rival { display: grid; grid-template-rows: minmax(0, 1fr) auto; gap: 8px; justify-items: center; min-width: 0; min-height: 0; height: 100%; padding: 10px; background: none; }
+    .fr .duel .rival:hover { background: var(--up2); }
+    .rival img { width: 100%; height: 100%; min-height: 0; object-fit: contain; border-radius: 8px; }
+    .rival b { font-size: 18px; }
     .finish { height: 100%; display: grid; gap: 18px; place-content: center; justify-items: center; text-align: center; padding: 20px; }
     .finish h1 { font-size: 34px !important; }
     .piles { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; }
@@ -8319,6 +8552,7 @@
     stageBtns.appendChild(clrStageBtn);
     stageHdr.appendChild(stageBtns);
     stageCard.appendChild(stageHdr);
+    stageCard.appendChild(stageRangeRow());
     if (stageRun) {
       stageLine.textContent = stageProgress();
       stageCard.appendChild(stageLine);
@@ -10154,7 +10388,7 @@
     Object.assign(view, {
       at: '', done: false, burst: true, grid: false, filter: 'all', picked: new Set(), lastPicked: '',
       checking: '', checkIds: [], split: null, full: false, zoom: false, zoomAt: '50% 50%', who: '', shot: '', look: 'one', spot: null, free: false, typeNow: false, page: 0,
-      startedAt: 0, presses: 0, seconds: 0, addingTag: false, gallery: false, renaming: '',
+      startedAt: 0, presses: 0, seconds: 0, addingTag: false, gallery: false, renaming: '', showdown: false,
     });
   }
   resetView();
@@ -10233,6 +10467,8 @@
             url,
             thumb: thumb && thumb.blob instanceof Blob ? makeObjectUrl(thumb.blob) : url,
             blob: url ? frame.blob : null,
+            width: frame && frame.width > 0 ? frame.width : 0,
+            height: frame && frame.height > 0 ? frame.height : 0,
             shape: frame && frame.width > 0 && frame.height > 0 ? frame.width / frame.height : 16 / 9,
             missing: !url,
           });
@@ -10369,6 +10605,12 @@
     scheduleSave();
   }
 
+  // While you split a group shot, Undo is about its boxes
+  function undoOrRedo(back) {
+    if (back && activeTab === 'sort' && view.split) undoSplitBox();
+    else timeTravel(back);
+  }
+
   function timeTravel(back) {
     const [from, to] = back ? [undoStack, redoStack] : [redoStack, undoStack];
     if (!session) return;
@@ -10435,6 +10677,7 @@
     view.zoom = false;
     view.split = null;
     view.spot = null;
+    view.showdown = false;
     if (tab === 'sort') view.done = !allPictures().some((p) => !p.to);
     if (tab === 'card' && view.full) setFullScreen(false);
     activeTab = tab;
@@ -10781,7 +11024,7 @@
       return;
     }
     if (event.ctrlKey || event.metaKey) {
-      if (code === 'KeyZ' && session) done(() => timeTravel(!event.shiftKey));
+      if (code === 'KeyZ' && session) done(() => undoOrRedo(!event.shiftKey));
       else if (code === 'KeyY' && session) done(() => timeTravel(false));
       else if (code === 'KeyA' && activeTab === 'sort' && view.grid) done(pickAll);
       return;
@@ -10802,7 +11045,7 @@
       return;
     }
     if (!isStageScreen(activeTab)) return;
-    if (code === 'KeyZ') return done(() => timeTravel(!event.shiftKey));
+    if (code === 'KeyZ') return done(() => undoOrRedo(!event.shiftKey));
     const run = { sort: sortKey, rate: rateKey, card: cardKey, stage: stageKey }[activeTab](event, code);
     if (run && (!event.repeat || /^Arrow/.test(code))) done(run);
     else if (run) event.preventDefault();
@@ -10817,6 +11060,7 @@
     if (activeTab === 'sort' && view.split) return stopSplit;
     if (activeTab === 'sort' && view.checking) return stopChecking;
     if (activeTab === 'sort' && view.grid) return view.picked.size ? () => { view.picked.clear(); renderActiveTab(); } : () => showGrid(false);
+    if (activeTab === 'rate' && view.showdown) return () => { view.showdown = false; renderActiveTab(); };
     if (activeTab === 'rate' && view.look !== 'one') return () => { view.look = 'one'; renderActiveTab(); };
     if (activeTab === 'stage') return () => goTo(nextStep() === 'stage' ? 'home' : nextStep());
     return null;
@@ -11118,6 +11362,11 @@
     const parsed = JSON.parse(await file.text());
     const groups = plainObject(parsed && parsed.groups) ? parsed.groups : null;
     if (!groups) throw new Error('Expected a saved faces JSON file.');
+    return addSavedFaces(groups);
+  }
+
+  // Adds to the faces that are already saved, and returns how many groups got new ones
+  async function addSavedFaces(groups) {
     const isDescriptor = (d) => Array.isArray(d) && d.length === 128 && d.every((n) => typeof n === 'number' && Number.isFinite(n));
     let importedGroups = 0;
     for (const [groupId, members] of Object.entries(groups)) {
@@ -11191,7 +11440,9 @@
     sortedBefore = new Map();
     if (bankSaveTimer !== null) {
       cancelTimer(bankSaveTimer);
-      saveBankNow();
+      const flush = saveBankNow;
+      saveBankNow = null;
+      if (flush) flush();
     }
   }
 
@@ -11365,6 +11616,60 @@
   function stopChecking() {
     view.checking = '';
     showGrid(false);
+  }
+
+  function confidentGuessCount() {
+    if (!settings.guessWho || !session) return 0;
+    const open = new Set(allPictures().filter((p) => !p.to).map((p) => p.id));
+    return confidentGuesses(guesses).filter(([id]) => open.has(id)).length;
+  }
+
+  function sortConfidentGuesses() {
+    if (!settings.guessWho || !session) return 0;
+    const open = new Set(allPictures().filter((p) => !p.to).map((p) => p.id));
+    const pairs = confidentGuesses(guesses).filter(([id]) => open.has(id));
+    if (!pairs.length) return 0;
+    const byTarget = new Map();
+    for (const [id, to] of pairs) {
+      if (!byTarget.has(to)) byTarget.set(to, []);
+      byTarget.get(to).push(id);
+    }
+    if (!view.startedAt) view.startedAt = Date.now();
+    view.presses++;
+    edit(`sorting ${pairs.length} confident ${pairs.length === 1 ? 'guess' : 'guesses'}`, (s) => {
+      for (const [to, ids] of byTarget) placePictures(s, ids, to, pictureContext);
+    });
+    view.zoom = false;
+    landAfter(pairs.map(([id]) => id));
+    renderActiveTab();
+    showDrawerToast(`Sorted ${pairs.length} sure ${pairs.length === 1 ? 'guess' : 'guesses'}`, 'ok');
+    return pairs.length;
+  }
+
+  let clusterIndex = 0;
+
+  function faceClusters() {
+    if (!settings.guessWho || !session || !looks.size) return [];
+    return clusterFaces(allPictures(), looks);
+  }
+
+  function selectFaceCluster(index = 0) {
+    const groups = faceClusters();
+    if (!groups.length) return;
+    clusterIndex = ((index % groups.length) + groups.length) % groups.length;
+    const ids = groups[clusterIndex];
+    view.checking = '';
+    view.grid = true;
+    view.filter = '';
+    view.zoom = false;
+    view.picked = new Set(ids);
+    view.lastPicked = '';
+    renderActiveTab();
+    showDrawerToast(`Cluster ${clusterIndex + 1}/${groups.length}: ${plural(ids.length, 'similar face')}. Press a member key to name them.`, 'info');
+  }
+
+  function nextFaceCluster() {
+    selectFaceCluster(clusterIndex + 1);
   }
 
   // =========================================================================
@@ -14348,6 +14653,8 @@
     const blurryLeft = list.filter((p) => !p.to && blurry.has(p.id)).length;
     const people = memberIds();
     const toCheck = guessGroups().reduce((sum, [, ids]) => sum + ids.length, 0);
+    const sureCount = settings.guessWho && !view.checking && !view.split ? confidentGuessCount() : 0;
+    const clusters = settings.guessWho && !view.checking && !view.split ? faceClusters() : [];
     const scan = settings.guessWho ? faceScanStatus() : null;
     const toSplit = view.split || view.checking ? [] : groupShotsLeft();
     const hint = settings.guessWho && !view.split && !view.grid && !view.done && !scan ? guessHint(view.at) : '';
@@ -14357,7 +14664,11 @@
       h('hr'),
       !view.split && [placeButton(GROUP_PILE, '0', 'Group'), placeButton(SKIP_PILE, 'X', 'Skip'), h('hr')],
       toSplit.length > 0 && h('button', { className: 'to-split', title: 'Makes a picture of each member out of the group shots, one shot from each burst', on: { click: () => openSplit(toSplit) } }, `Split ${plural(toSplit.length, 'group shot')}`),
+      sureCount > 1 && h('button', { className: 'go sure', title: 'One-click sort for high-confidence face matches (undoable)', on: { click: () => sortConfidentGuesses() } }, `Sort ${sureCount} sure`),
       toCheck > 1 && !view.checking && !view.split && h('button', { className: 'go check', title: 'See all guesses together, one member at a time', on: { click: () => checkGuesses() } }, `Check ${toCheck} guesses `, key('C')),
+      clusters.length > 0 && h('div', { className: 'row' },
+        h('button', { className: 'flat', title: 'Select a cluster of matching unsorted faces so you can name them all at once', on: { click: () => selectFaceCluster(0) } }, `Group ${clusters[0].length} similar`),
+        clusters.length > 1 && h('button', { className: 'flat', title: `Cycle through all ${clusters.length} face clusters`, on: { click: () => nextFaceCluster() } }, `Next (${clusters.length}) ›`)),
       scan && h('div', { className: 'sub', text: `Checking faces: ${scan.done}/${scan.total}` }),
       hint && h('div', { className: 'sub', text: hint }),
       toggleRow('Guess members', settings.guessWho, () => { patchSettings({ guessWho: !settings.guessWho }); renderActiveTab(); findFaces(); }, { title: 'After you sort a few pictures, the app suggests a member for the rest. Your pictures stay on this computer. The first time it downloads about 40 MB.' }),
@@ -14569,10 +14880,82 @@
       stopSplit();
       return;
     }
-    view.split = { id, queue: rest, total, made, boxes: [], at: 0, seen: '', busy: false };
+    view.split = { id, queue: rest, total, made, boxes: [], at: 0, seen: '', busy: false, undo: [] };
     view.at = id;
     findFaces();
     renderActiveTab();
+  }
+
+  const MAX_SPLIT_UNDO = 25;
+  function saveSplitUndo(split) {
+    if (!split) return;
+    if (!Array.isArray(split.undo)) split.undo = [];
+    split.undo.push({
+      boxes: split.boxes.map((b) => ({ ...b, face: b.face ? { ...b.face } : b.face })),
+      at: split.at,
+      seen: split.seen,
+      chose: split.chose,
+    });
+    if (split.undo.length > MAX_SPLIT_UNDO) split.undo.shift();
+  }
+
+  function undoSplitBox() {
+    const { split } = view;
+    if (!split || split.busy) return;
+    if (!Array.isArray(split.undo) || !split.undo.length) {
+      showDrawerToast('No box changes to undo', 'info');
+      return;
+    }
+    const prev = split.undo.pop();
+    split.boxes = prev.boxes;
+    split.at = clamp(prev.at, 0, Math.max(0, split.boxes.length - 1));
+    split.seen = prev.seen;
+    split.chose = prev.chose;
+    renderActiveTab();
+    showDrawerToast('Undid last box change', 'info');
+  }
+
+  function sourceDims(id) {
+    const entry = stagePictures.get(id) || {};
+    if (entry.width > 0 && entry.height > 0) return { width: entry.width, height: entry.height };
+    const shape = Number.isFinite(entry.shape) && entry.shape > 0 ? entry.shape : 16 / 9;
+    return { width: Math.round(1080 * shape), height: 1080 };
+  }
+
+  function boxResLabel(box, dims) {
+    const w = Math.max(1, Math.round(box.w * dims.width));
+    const hPx = Math.max(1, Math.round(box.h * dims.height));
+    return { text: `${w}×${hPx}`, low: w < 350 || hPx < 450 };
+  }
+
+  function applySplitPreset(preset) {
+    const { split } = view;
+    if (!split || split.busy || !split.boxes.length) return;
+    const shape = shapeOf(split.id);
+    saveSplitUndo(split);
+    for (const box of split.boxes) {
+      const f = box.face;
+      const cx = f && Number.isFinite(f.x) ? f.x : box.x + box.w / 2;
+      const fy = f && Number.isFinite(f.y) ? f.y : box.y + box.h * 0.22;
+      const fh = f && Number.isFinite(f.h) && f.h > 0 ? f.h : 0.14;
+      let next;
+      if (preset === 'closeup') {
+        const hBox = clamp(fh * 2.4, 0.22, 0.96);
+        const wBox = clamp((hBox / shape) * 0.95, CUT_LEAST, 1);
+        next = { x: cx - wBox / 2, y: fy - hBox * 0.36, w: wBox, h: hBox };
+      } else if (preset === 'waist') {
+        const hBox = clamp(fh * 4.2, 0.38, 0.96);
+        const wBox = clamp((hBox / shape) * 0.8, CUT_LEAST, 1);
+        next = { x: cx - wBox / 2, y: fy - hBox * 0.24, w: wBox, h: hBox };
+      } else {
+        const hBox = 0.96;
+        const wBox = clamp((hBox / shape) * 0.56, CUT_LEAST, 1);
+        next = { x: cx - wBox / 2, y: 0.02, w: wBox, h: hBox };
+      }
+      Object.assign(box, tidyBox(next), { mine: true, id: '', instead: box.id || box.instead });
+    }
+    renderActiveTab();
+    showDrawerToast(`Reframed ${split.boxes.length} ${split.boxes.length === 1 ? 'box' : 'boxes'} (${preset})`, 'info');
   }
 
   function stopSplit() {
@@ -14624,6 +15007,7 @@
       showDrawerToast('Click or draw around someone first', 'info');
       return;
     }
+    saveSplitUndo(split);
     for (const other of split.boxes) if (other !== box && other.to === to) Object.assign(other, { to: '', mine: true });
     Object.assign(box, { to, mine: true });
     split.chose = true;
@@ -14635,6 +15019,7 @@
   function dropBox() {
     const { split } = view;
     if (!split.boxes.length) return;
+    saveSplitUndo(split);
     split.boxes.splice(split.at, 1);
     split.chose = true;
     // From here on the boxes are yours, so a face that comes in late doesn't bring it back
@@ -14672,7 +15057,9 @@
     const stage = session;
     try {
       const source = await SessionStore.getFrame(split.id);
-      const image = await createImageBitmap(stagePictures.get(split.id).blob);
+      const entry = stagePictures.get(split.id);
+      if (!entry || !entry.blob) throw new Error('The original picture is missing.');
+      const image = await createImageBitmap(entry.blob);
       const parts = [];
       const fresh = [];
       try {
@@ -14690,16 +15077,16 @@
             id, schemaVersion: SCHEMA_VERSION, videoId, time, width, height, blob, createdAt: Date.now(),
             info: { ...info, member: placeName(box.to) },
           }, thumbBlob);
-          fresh.push({ id, time, blob, thumbBlob, shape: width / height });
+          fresh.push({ id, time, blob, thumbBlob, width, height, shape: width / height });
           parts.push({ id, to: box.to, box, face, instead: box.instead });
         }
       } finally {
         image.close();
       }
       if (session !== stage) return; // Another stage was opened. The pictures are in All pictures.
-      for (const { id, time, blob, thumbBlob, shape } of fresh) {
+      for (const { id, time, blob, thumbBlob, width, height, shape } of fresh) {
         const url = makeObjectUrl(blob);
-        stagePictures.set(id, { time, url, thumb: thumbBlob ? makeObjectUrl(thumbBlob) : url, blob, shape, missing: false });
+        stagePictures.set(id, { time, url, thumb: thumbBlob ? makeObjectUrl(thumbBlob) : url, blob, width, height, shape, missing: false });
       }
       const list = allPictures();
       const { burst } = list.find((p) => p.id === split.id) || {};
@@ -14729,6 +15116,7 @@
       e.preventDefault();
       split.chose = true;
       const area = layer.getBoundingClientRect();
+      if (!area.width || !area.height) return;
       const at = (ev) => ({ x: clamp((ev.clientX - area.left) / area.width, 0, 1), y: clamp((ev.clientY - area.top) / area.height, 0, 1) });
       const from = at(e);
       const node = e.target.closest('.cut');
@@ -14736,22 +15124,31 @@
       let box = node && split.boxes[Number(node.dataset.box)];
       const was = box && { ...box };
       if (box) split.at = Number(node.dataset.box);
+      const dims = sourceDims(split.id);
       let moved = false;
+      let savedUndo = false;
       let drawn = node;
       const put = (next) => {
         // A cut that changes shape is a new picture
         Object.assign(box, tidyBox(next), { mine: true, id: '', instead: box.id || box.instead });
         for (const [name, value] of Object.entries(boxStyle(box))) drawn.style.setProperty(name, value);
+        const badge = drawn.querySelector('.res');
+        if (badge) {
+          const res = boxResLabel(box, dims);
+          badge.textContent = res.text;
+          badge.classList.toggle('low', res.low);
+        }
       };
       const move = (ev) => {
         const to = at(ev);
         const [dx, dy] = [to.x - from.x, to.y - from.y];
         if (!moved && Math.hypot(dx * area.width, dy * area.height) < 5) return;
         moved = true;
+        if (!savedUndo) { saveSplitUndo(split); savedUndo = true; }
         if (!box) {
           box = { to: '', x: from.x, y: from.y, w: CUT_LEAST, h: CUT_LEAST };
           split.at = split.boxes.push(box) - 1;
-          drawn = h('div', { className: 'cut now' });
+          drawn = h('div', { className: 'cut now' }, h('span', { className: 'res' }));
           layer.append(drawn);
         }
         if (!was) put({ x: Math.min(from.x, to.x), y: Math.min(from.y, to.y), w: Math.abs(dx), h: Math.abs(dy) });
@@ -14764,7 +15161,14 @@
         window.removeEventListener('pointercancel', stop);
         dragging = false;
         if (view.split !== split) return;
-        if (!box && ev.type === 'pointerup') {
+        if (ev.type === 'pointercancel' && savedUndo && Array.isArray(split.undo) && split.undo.length) {
+          const prev = split.undo.pop();
+          split.boxes = prev.boxes;
+          split.at = clamp(prev.at, 0, Math.max(0, split.boxes.length - 1));
+          split.seen = prev.seen;
+          split.chose = prev.chose;
+        } else if (!box && ev.type === 'pointerup') {
+          saveSplitUndo(split);
           // About as big as the others, with the click on the chest
           const [like] = [...split.boxes].sort((a, b) => b.h - a.h);
           const [w, tall] = like ? [like.w, like.h] : [0.55 / shapeOf(split.id), 0.9];
@@ -14784,13 +15188,20 @@
   function drawSplit() {
     fillSplit();
     const { split } = view;
+    const dims = sourceDims(split.id);
     const layer = h('div', { className: 'cuts', style: { '--shape': shapeOf(split.id) } },
       bigPicture(split.id),
-      split.boxes.map((b, i) => h('div', {
-        className: `cut ${i === split.at ? 'now' : ''} ${b.to ? 'named' : ''}`,
-        data: { box: i },
-        style: { ...boxStyle(b), '--c': b.to ? placeColor(b.to) : '#ffffff' },
-      }, h('b', { text: b.to ? placeName(b.to) : 'Who?' }), h('i', { className: 'grip' }))));
+      split.boxes.map((b, i) => {
+        const res = boxResLabel(b, dims);
+        return h('div', {
+          className: `cut ${i === split.at ? 'now' : ''} ${b.to ? 'named' : ''}`,
+          data: { box: i },
+          style: { ...boxStyle(b), '--c': b.to ? placeColor(b.to) : '#ffffff' },
+        },
+        h('b', { text: b.to ? placeName(b.to) : 'Who?' }),
+        h('span', { className: `res ${res.low ? 'low' : ''}`, title: res.low ? 'Low resolution crop — consider a wider box or higher-res frame' : `${res.text} px`, text: res.text }),
+        h('i', { className: 'grip' }));
+      }));
     wireSplit(layer);
     const looking = settings.guessWho && !facesFailed && !looks.has(split.id) && split.seen !== 'cuts';
     const named = split.boxes.filter((b) => b.to).length;
@@ -14803,6 +15214,9 @@
         h('h2', { text: 'Who is where?' }),
         h('span', { className: 'sub', role: 'status', text: what }),
         split.total > 1 && h('span', { className: 'sub', text: `Group shot ${at} of ${split.total}` }),
+        split.boxes.length > 0 && h('div', { className: 'row', style: { gap: '4px' } },
+          [['full', 'Full'], ['waist', 'Waist'], ['closeup', 'Close']].map(([preset, label]) =>
+            h('button', { className: 'flat', title: `Reframe all boxes to ${label.toLowerCase()} (Z to undo)`, on: { click: () => applySplitPreset(preset) } }, label))),
         h('button', { className: 'go push', on: { click: acceptSplit } }, named ? `Make ${plural(named, 'picture')} ` : 'Done ', key('Enter')),
         h('button', { className: 'flat', on: { click: stopSplit } }, 'Stop ', key('Esc'))),
       h('div', { className: 'shot' }, layer));
@@ -14812,7 +15226,8 @@
     const people = memberIds().length;
     return [
       ['Enter', 'Make the pictures', acceptSplit], [people > 1 ? `1 to ${Math.min(9, people)}` : '1', 'Name the white box'],
-      ['← →', 'Other boxes'], ['X', 'Remove the box', dropBox], ['Click', 'Add someone'], ['Drag', 'Move or draw a box'],
+      ['← →', 'Other boxes'], ['X', 'Remove the box', dropBox], ['Z', 'Undo', undoSplitBox],
+      ['Click', 'Add someone'], ['Drag', 'Move or draw a box'],
       ['S', 'Pass this one', nextSplit], ['Esc', 'Stop', stopSplit],
     ];
   }
@@ -14986,6 +15401,7 @@
       });
     }
     const last = people[people.length - 1] === view.who;
+    const ties = tiedPairs().length;
     return h('aside', { className: 'rail', 'data-scroll': 'rail' },
       board,
       h('div', {},
@@ -14998,13 +15414,79 @@
       note,
       h('div', { className: 'seg', role: 'group', 'aria-label': 'Show' },
         [['one', 'One'], ['two', 'Compare'], ['all', 'All']].map(([id, label]) => pressable(label, view.look === id, () => { view.look = id; view.zoom = false; renderActiveTab(); }))),
+      ties > 0 && h('button', { className: 'flat', title: 'Head-to-head tiebreaker for members sharing the exact same score', on: { click: () => { view.showdown = true; renderActiveTab(); } } }, `Break ${plural(ties, 'tie')}`),
       h('button', { className: 'go', on: { click: () => stepPerson(1) } }, last ? 'Make the card ' : 'Next member ', key('Enter')));
+  }
+
+  function tiedPairs() {
+    const scored = ratePeople()
+      .map((id) => ({ id, score: normalizeScore(session.members[id].score) }))
+      .filter((x) => x.score !== null)
+      .sort((a, b) => b.score - a.score);
+    const pairs = [];
+    for (let i = 0; i < scored.length; i++) {
+      for (let j = i + 1; j < scored.length; j++) {
+        if (scored[i].score === scored[j].score) pairs.push([scored[i].id, scored[j].id, scored[i].score]);
+      }
+    }
+    return pairs;
+  }
+
+  function pickShowdownWinner(winnerId, loserId) {
+    const w = session.members[winnerId];
+    const l = session.members[loserId];
+    if (!w || !l) return;
+    const scores = Object.fromEntries(ratePeople()
+      .map((id) => [id, normalizeScore(session.members[id].score)])
+      .filter(([, score]) => score !== null));
+    if (scores[winnerId] === undefined || scores[winnerId] !== scores[loserId]) return;
+    const changed = settleTie(scores, winnerId, loserId);
+    edit(`tiebreaker: ${w.name} over ${l.name}`, (s) => {
+      for (const [id, score] of Object.entries(changed)) s.members[id].score = score;
+    });
+    if (!tiedPairs().length) {
+      view.showdown = false;
+      showDrawerToast('All ties broken', 'ok');
+    }
+    renderActiveTab();
+  }
+
+  function drawShowdown() {
+    const pairs = tiedPairs();
+    if (!pairs.length) {
+      view.showdown = false;
+      return drawRate();
+    }
+    const [aId, bId, tiedScore] = pairs[0];
+    const cardOf = (id, otherId, sideKey) => {
+      const m = session.members[id];
+      const picId = m.frameId || (ownPictures(id)[0] || {}).id || '';
+      return h('button', {
+        className: 'rival',
+        title: `Pick ${m.name} to win this tie (${sideKey})`,
+        on: { click: () => pickShowdownWinner(id, otherId) },
+      },
+      picId ? h('img', { alt: m.name, src: urlOf(picId) }) : h('span', { className: 'fr-wait', text: 'No photo' }),
+      h('b', { text: `${m.name} ${sideKey}`, style: { color: placeColor(id) } }));
+    };
+    screenEl.replaceChildren(h('div', { className: 'gbox' },
+      h('div', { className: 'row gbar' },
+        h('h2', { text: `Tiebreaker at ${tiedScore.toFixed(1)}` }),
+        h('span', { className: 'sub', text: `${plural(pairs.length, 'tied pair')} left · click winner or press ← / →` }),
+        h('button', { className: 'flat push', on: { click: () => { view.showdown = false; renderActiveTab(); } } }, 'Done ', key('Esc'))),
+      h('div', { className: 'duel' },
+        cardOf(aId, bId, '←'),
+        cardOf(bId, aId, '→'))));
   }
 
   function drawRate() {
     const people = ratePeople();
     if (!people.length) {
       goTo('sort');
+      return;
+    }
+    if (view.showdown) {
+      drawShowdown();
       return;
     }
     if (!people.includes(view.who)) {
@@ -15054,6 +15536,7 @@
   }
 
   function rateKeys() {
+    if (view.showdown) return [['← →', 'Pick the winner'], ['Z', 'Undo', () => timeTravel(true)], ['Esc', 'Done', () => { view.showdown = false; renderActiveTab(); }]];
     return [
       ['1 to 0', 'Score'], ['8 then 5', 'Makes 8.5'], ['↑ ↓', 'Half point'], ['← →', 'Pictures'],
       ['Space', 'On the card', () => star(view.shot)], ['M', 'Make main', () => star(view.shot, true)],
@@ -15068,6 +15551,11 @@
   }
 
   function rateKey(event, code) {
+    if (view.showdown) {
+      const [pair] = tiedPairs();
+      if (!pair) return null;
+      return { ArrowLeft: () => pickShowdownWinner(pair[0], pair[1]), ArrowRight: () => pickShowdownWinner(pair[1], pair[0]) }[code] || null;
+    }
     const digit = digitOf(code);
     if (digit !== null) return () => typeDigit(digit);
     const letter = (/^Key([A-Z])$/.exec(code) || [])[1];
@@ -15133,18 +15621,35 @@
     return (values.cardLayout === 'tierlist' ? renderTierListCard : renderCard)(shown, how, name, { scale, small });
   }
 
+  const EXPORT_FORMATS = {
+    png: { mime: 'image/png', ext: 'png', quality: 1, label: 'PNG' },
+    jpeg: { mime: 'image/jpeg', ext: 'jpg', quality: 0.94, label: 'JPEG' },
+    webp: { mime: 'image/webp', ext: 'webp', quality: 0.92, label: 'WebP' },
+  };
+  let exportFormat = 'png';
+  let exportScaleOverride = 0; // 0 = auto
+  const exportSpec = () => EXPORT_FORMATS[exportFormat] || EXPORT_FORMATS.png;
+  const extForBlob = (blob, fallback) => {
+    const t = blob && blob.type;
+    if (t === 'image/png') return 'png';
+    if (t === 'image/jpeg') return 'jpg';
+    if (t === 'image/webp') return 'webp';
+    return fallback;
+  };
+
   // Small cards twice as sharp as the social networks show them, unless that would be huge
   function savedScale() {
+    if (exportScaleOverride > 0) return exportScaleOverride;
     const people = isEachCard() ? 1 : cardPeople().length;
     return settings.cardLayout === 'frames' && people > 8 ? 1.5 : settings.cardLayout === 'tierlist' ? 1 : 2;
   }
 
   const finishedCard = (soloId = cardMember()) => paintCard(settings, { scale: savedScale(), soloId });
 
-  function cardFileName(soloId = cardMember()) {
+  function cardFileName(soloId = cardMember(), ext = exportSpec().ext) {
     const parts = [groupNameOf(session) || 'kpop', session.meta.song, outfitLabel(session), session.meta.date, settings.cardLayout,
       soloId && placeName(soloId), isLookLayout(settings.cardLayout) || settings.cardLayout === 'grid' ? cardShape(settings).replace(':', 'x') : ''];
-    return `${sanitizeFilename(parts.filter(Boolean).join('_'))}.png`;
+    return `${sanitizeFilename(parts.filter(Boolean).join('_'))}.${ext}`;
   }
 
   let savingCard = false;
@@ -15162,23 +15667,78 @@
 
   function saveCard() {
     return whileSaving(async () => {
+      const stage = session;
+      const member = cardMember();
       const folder = await openDestination();
-      const name = cardFileName();
-      const blob = await canvasToBlob(await finishedCard(), 'image/png', 1);
+      if (session !== stage) return;
+      const spec = exportSpec();
+      const blob = await canvasToBlob(await finishedCard(member), spec.mime, spec.quality);
+      if (session !== stage) return;
+      const name = cardFileName(member, extForBlob(blob, spec.ext));
       logStatus(`Saved the card to ${await saveFile(folder, blob, name)}.`, 'ok');
     });
   }
 
   function saveEveryCard() {
     return whileSaving(async () => {
+      const stage = session;
       const folder = await openDestination();
+      if (session !== stage) return;
+      const spec = exportSpec();
       const people = cardPeople();
       let where = '';
       for (const [i, id] of people.entries()) {
+        if (session !== stage) return;
         showDrawerToast(`Saving ${i + 1} of ${people.length}`, 'info');
-        where = await saveFile(folder, await canvasToBlob(await finishedCard(id), 'image/png', 1), cardFileName(id));
+        const blob = await canvasToBlob(await finishedCard(id), spec.mime, spec.quality);
+        if (session !== stage) return;
+        where = await saveFile(folder, blob, cardFileName(id, extForBlob(blob, spec.ext)));
       }
       logStatus(`Saved ${plural(people.length, 'card')} to ${where}.`, 'ok');
+    });
+  }
+
+  function carouselEntryName(index, slug, ext) {
+    return `${String(index).padStart(2, '0')}-${sanitizeFilename(slug || 'card')}.${ext}`;
+  }
+
+  function saveCarouselZip() {
+    return whileSaving(async () => {
+      const stage = session;
+      const people = cardPeople();
+      if (!people.length) throw new Error('Add members first.');
+      const spec = exportSpec();
+      const scale = savedScale();
+      const entries = [];
+      const total = people.length + 1;
+      showDrawerToast(`Rendering slide 1 of ${total}`, 'info');
+      const overviewValues = isEachCard() ? { ...settings, cardEach: false, ...(settings.cardLayout === 'solo' ? { cardLayout: 'wall' } : {}) } : settings;
+      const overviewBlob = await canvasToBlob(await paintCard(overviewValues, { scale, soloId: '' }), spec.mime, spec.quality);
+      if (session !== stage) return;
+      entries.push({ name: carouselEntryName(1, 'overview', extForBlob(overviewBlob, spec.ext)), blob: overviewBlob });
+      const soloValues = { ...settings, cardEach: true };
+      for (const [i, id] of people.entries()) {
+        if (session !== stage) return;
+        showDrawerToast(`Rendering slide ${i + 2} of ${total}`, 'info');
+        const blob = await canvasToBlob(await paintCard(soloValues, { scale, soloId: id }), spec.mime, spec.quality);
+        if (session !== stage) return;
+        entries.push({ name: carouselEntryName(i + 2, placeName(id), extForBlob(blob, spec.ext)), blob });
+      }
+      const now = new Date();
+      const meta = [];
+      const parts = [];
+      for (const entry of entries) {
+        const bytes = new Uint8Array(await entry.blob.arrayBuffer());
+        meta.push({ name: entry.name, size: bytes.length, crc: crc32(bytes), date: now });
+        parts.push(bytes);
+      }
+      const { locals, directory } = buildZipHeaders(meta);
+      const zipParts = [];
+      for (let i = 0; i < parts.length; i++) zipParts.push(locals[i], parts[i]);
+      zipParts.push(directory);
+      const zipName = `${sanitizeFilename([groupNameOf(session) || 'kpop', session.meta.song, outfitLabel(session), session.meta.date, 'carousel'].filter(Boolean).join('_'))}.zip`;
+      downloadBlob(new Blob(zipParts, { type: 'application/zip' }), zipName);
+      logStatus(`Downloaded ${zipName} (${entries.length} slides).`, 'ok');
     });
   }
 
@@ -15203,6 +15763,15 @@
       .catch((err) => logStatus(`Copy failed: ${err.message}`, 'err'));
   }
 
+  let showSafeZones = false;
+
+  function copyCardCaption() {
+    const caption = formatPostCaption(session, groupNameOf(session), settings);
+    navigator.clipboard.writeText(caption)
+      .then(() => logStatus('Copied post caption.', 'ok'))
+      .catch((err) => logStatus(`Copy failed: ${err.message}`, 'err'));
+  }
+
   // --- Preview: a canvas with a clickable frame over every picture ---
   let cardTurn = 0;
   let previewCanvas = null;
@@ -15220,7 +15789,15 @@
       previewCanvas = canvas;
       canvas.setAttribute('role', 'img');
       canvas.setAttribute('aria-label', 'The card');
-      const frame = h('div', { className: `sheet ${isFree() ? 'is-free' : ''}`, style: { '--w': canvas.width, '--h': canvas.height } }, canvas, cardOverlay(canvas));
+      const shape = cardShape(settings);
+      const safeGuide = showSafeZones
+        ? h('div', {
+          className: `safe-zone ${shape === '9:16' ? 'is-story' : 'is-feed'}`,
+          'aria-hidden': 'true',
+          title: 'Preview-only safe area guide (not exported)',
+        })
+        : null;
+      const frame = h('div', { className: `sheet ${isFree() ? 'is-free' : ''}`, style: { '--w': canvas.width, '--h': canvas.height } }, canvas, cardOverlay(canvas), safeGuide);
       if (dragging && box.firstChild) box.querySelector('canvas').replaceWith(canvas);
       else {
         box.replaceChildren(frame);
@@ -15446,12 +16023,21 @@
       fold('details', 'Text on the card', details),
       fold('spacing', 'Spacing and corners', spacing),
       fold('order', 'Order of members', () => [orderList(), ordered]),
-      fold('more', 'More', () => [h('button', { text: 'Copy as text', on: { click: copyCardText } }), h('button', { text: 'Save scores and links (JSON)', on: { click: saveStageData } }), renderFolderRow(token)]),
+      fold('more', 'More', () => [
+        h('div', { className: 'seg', role: 'group', 'aria-label': 'Export format' }, Object.entries(EXPORT_FORMATS).map(([id, info]) => pressable(info.label, exportFormat === id, () => { exportFormat = id; renderActiveTab(); }))),
+        h('div', { className: 'seg', role: 'group', 'aria-label': 'Export scale' }, [[0, 'Auto'], [1, '1×'], [2, '2×']].map(([val, label]) => pressable(label, exportScaleOverride === val, () => { exportScaleOverride = val; renderActiveTab(); }))),
+        toggleRow('Safe-zone guides (preview)', showSafeZones, () => { showSafeZones = !showSafeZones; renderActiveTab(); }, { title: 'Shows IG/TikTok UI safe margins on the preview only — never exported' }),
+        h('button', { text: 'Copy post caption', on: { click: copyCardCaption } }),
+        h('button', { text: 'Copy as text', on: { click: copyCardText } }),
+        h('button', { text: 'Save scores and links (JSON)', on: { click: saveStageData } }),
+        renderFolderRow(token),
+      ]),
       h('div', { className: 'finals' },
         h('span', { className: 'sub size-note' }),
         faceCropsToReset().length > 0 && h('button', { className: 'flat', text: 'Center faces', title: 'Reset manual crops to detected face centers for this stage', on: { click: centerAllFaces } }),
+        people.length > 0 && h('button', { className: 'flat', text: 'Carousel ZIP', title: 'Download numbered overview + member slides in a single ZIP for threads', on: { click: saveCarouselZip } }),
         h('button', { className: 'go', on: { click: copyCard } }, 'Copy picture ', key('Enter')),
-        h('button', { on: { click: saveCard } }, 'Save PNG ', key('S'))));
+        h('button', { on: { click: saveCard } }, `Save ${exportSpec().label} `, key('S'))));
 
     const mid = h('div', { className: 'mid' }, cardTools());
     const box = h('div', { className: `prev ${layout === 'frames' ? 'is-tall' : ''}` });
@@ -15866,6 +16452,26 @@
     }
   }
 
+  let compareSnapshot = null;
+
+  function comparePresetBanner() {
+    if (!compareSnapshot) return null;
+    const rows = [
+      ['Layout', compareSnapshot.cardLayout, settings.cardLayout],
+      ['Shape', compareSnapshot.cardAspect, cardShape(settings)],
+      ['Font', compareSnapshot.cardFont, settings.cardFont || 'own'],
+      ['Pattern', compareSnapshot.cardPattern, settings.cardPattern || 'own'],
+      ['Bg', compareSnapshot.cardBack || 'default', settings.cardBack || 'default'],
+      ['Accent', compareSnapshot.cardMark || 'default', settings.cardMark || 'default'],
+    ].filter(([, a, b]) => a !== b);
+    const summary = rows.length
+      ? rows.map(([k, a, b]) => `${k}: ${a} → ${b}`).join(' · ')
+      : 'Identical to pinned look';
+    return h('div', { className: 'row sub', style: { padding: '6px 8px', background: 'rgba(255,255,255,0.06)', 'border-radius': '6px' } },
+      h('b', { text: 'Compare: ' }),
+      h('span', { text: summary }));
+  }
+
   function openGallery(open = true) {
     view.gallery = open;
     view.spot = null;
@@ -15955,7 +16561,28 @@
         search,
         clearSearch,
         matchCount,
+        h('button', {
+          className: 'flat',
+          text: compareSnapshot ? 'Clear compare' : 'Pin current to compare',
+          title: 'Pin the current card look and compare it side by side with the active preset',
+          on: {
+            click: () => {
+              compareSnapshot = compareSnapshot ? null : {
+                name: 'Pinned',
+                cardLayout: settings.cardLayout,
+                cardAspect: cardShape(settings),
+                cardBack: settings.cardBack || '',
+                cardInk: settings.cardInk || '',
+                cardMark: settings.cardMark || '',
+                cardFont: settings.cardFont || 'own',
+                cardPattern: settings.cardPattern || 'own',
+              };
+              renderActiveTab();
+            },
+          },
+        }),
         h('button', { className: 'go push', on: { click: () => openGallery(false) } }, 'Done ', key('Esc'))),
+      comparePresetBanner(),
       shuffleBar(),
       grid,
       h('div', { className: 'row pick-save' },
@@ -16716,7 +17343,22 @@
     input.value = normalizeHexColor(value, normalizeHexColor(fallback, '#ffffff'));
     input.addEventListener('input', () => { onPick(input.value, once); refreshPreview(true); });
     input.addEventListener('change', () => renderActiveTab());
-    return h('div', { className: 'row colr' }, h('label', { className: 'row' }, input, label), value && h('button', { className: 'flat push', text: 'Reset', on: { click: () => { onPick(''); renderActiveTab(); } } }));
+    const pick = typeof window !== 'undefined' && typeof window.EyeDropper === 'function'
+      ? h('button', {
+        className: 'flat',
+        text: 'Pick',
+        title: 'Pick a color from the screen',
+        on: {
+          click: async () => {
+            try {
+              const res = await new window.EyeDropper().open();
+              if (res && res.sRGBHex) { onPick(res.sRGBHex); renderActiveTab(); }
+            } catch (_) {}
+          },
+        },
+      })
+      : null;
+    return h('div', { className: 'row colr' }, h('label', { className: 'row' }, input, label), pick, value && h('button', { className: 'flat push', text: 'Reset', on: { click: () => { onPick(''); renderActiveTab(); } } }));
   }
 
   const percent = (v) => `${Math.round(v * 100)}%`;
@@ -17467,7 +18109,143 @@
   function renderAppSettingsTab(token) {
     const [leftCol, rightCol] = addSplit('even');
     leftCol.append(renderTagsCard(), renderRatingCard(), renderGuessCard(token));
-    rightCol.append(renderAppBackupCard(token), renderFilesCard(token));
+    rightCol.append(renderAppBackupCard(token), renderFilesCard(token), renderStorageCard(token));
+  }
+
+  function formatStorageBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+    if (bytes < 1024) return `${Math.round(bytes)} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  function skippedBlurryFrameIds() {
+    if (!session || typeof allPictures !== 'function' || typeof blurry === 'undefined') return [];
+    const starred = new Set(Array.isArray(session.stars) ? session.stars : []);
+    const cutSources = new Set(Object.values(session.cuts || {}).map((c) => c && c.from).filter(Boolean));
+    const kept = (id) => typeof isKeptFrameId === 'function' && isKeptFrameId(id);
+    return allPictures()
+      .filter((p) => p.to === SKIP_PILE && blurry.has(p.id) && !starred.has(p.id) && !cutSources.has(p.id) && !kept(p.id))
+      .map((p) => p.id);
+  }
+
+  function nearDuplicateFrameCount() {
+    if (!session || typeof allPictures !== 'function') return 0;
+    const times = allPictures()
+      .map((p) => (Number.isFinite(p.time) ? p.time : null))
+      .filter((t) => t !== null)
+      .sort((a, b) => a - b);
+    let dupes = 0;
+    for (let i = 1; i < times.length; i++) {
+      if (times[i] - times[i - 1] < 0.15) dupes++;
+    }
+    return dupes;
+  }
+
+  function renderStorageCard(token) {
+    const statsEl = el('div', 'muted', 'Checking storage…');
+    const quotaEl = el('div', 'muted', '');
+    const btnRow = el('div', 'row');
+    const refreshBtn = el('button', 'btn sm', 'Refresh');
+    refreshBtn.type = 'button';
+    const trimBtn = el('button', 'btn sm', 'Trim skipped blurry');
+    trimBtn.type = 'button';
+
+    const update = () => {
+      const skippedIds = skippedBlurryFrameIds();
+      const dupes = nearDuplicateFrameCount();
+      trimBtn.disabled = !skippedIds.length;
+      trimBtn.textContent = skippedIds.length ? `Trim ${skippedIds.length} skipped blurry` : 'No skipped blurry shots';
+
+      Promise.all([
+        SessionStore.listSessions().catch(() => []),
+        SessionStore.listAllFrameIds().catch(() => []),
+        FaceBank.listAll().catch(() => []),
+      ]).then(([sessions, frameIds, faceGroups]) => {
+        if (token !== renderToken) return;
+        const dupeNote = dupes > 0 ? ` · ${plural(dupes, 'near-duplicate timestamp')}` : '';
+        statsEl.textContent = `${plural(sessions.length, 'stage')} · ${plural(frameIds.length, 'picture')} · ${plural(faceGroups.length, 'saved face group')}${dupeNote}`;
+      });
+
+      if (navigator.storage && typeof navigator.storage.estimate === 'function') {
+        navigator.storage.estimate().then((est) => {
+          if (token !== renderToken) return;
+          const used = est && Number.isFinite(est.usage) ? est.usage : 0;
+          const quota = est && Number.isFinite(est.quota) ? est.quota : 0;
+          const pct = quota > 0 ? Math.min(100, Math.round((used / quota) * 100)) : 0;
+          quotaEl.textContent = quota > 0 ? `Browser storage: ${formatStorageBytes(used)} of ${formatStorageBytes(quota)} (${pct}%)` : `Browser storage: ${formatStorageBytes(used)}`;
+        }).catch(() => { quotaEl.textContent = ''; });
+      }
+    };
+
+    refreshBtn.addEventListener('click', update);
+    trimBtn.addEventListener('click', async () => {
+      const ids = skippedBlurryFrameIds();
+      if (!ids.length || !session || trimBtn.disabled) return;
+      trimBtn.disabled = true;
+      const drop = new Set(ids);
+      const count = ids.length;
+      try {
+        edit(`trimming ${plural(count, 'skipped blurry picture')}`, (s) => {
+          placePictures(s, ids, '', pictureContext);
+          if (Array.isArray(s.staging)) s.staging = s.staging.filter((x) => !drop.has(x.frameId));
+          if (Array.isArray(s.stars)) s.stars = s.stars.filter((id) => !drop.has(id));
+        });
+        if (!settings.keepAllCaptures && typeof cleanUpStorage === 'function') {
+          await cleanUpStorage(activeVideoId, typeof collectUndoFrameIds === 'function' ? collectUndoFrameIds() : undefined);
+        }
+        logStatus(
+          settings.keepAllCaptures
+            ? `Removed ${plural(count, 'skipped blurry picture')} from this stage (kept in All pictures because "Keep every capture" is on).`
+            : `Trimmed ${plural(count, 'skipped blurry picture')} from this stage. To free the space, delete them in All pictures.`,
+          'ok'
+        );
+      } catch (err) {
+        logStatus(`Could not trim pictures: ${err.message}`, 'err');
+      } finally {
+        if (token === renderToken) update();
+      }
+    });
+
+    const fullBackupBtn = el('button', 'btn sm', 'Full backup (JSON)');
+    fullBackupBtn.type = 'button';
+    fullBackupBtn.title = 'Download stages, pictures, groups, settings, presets, and saved faces in one JSON file. Open files brings it back.';
+    fullBackupBtn.addEventListener('click', () => {
+      fullBackupBtn.disabled = true;
+      exportFullBackup()
+        .catch((err) => logStatus(`Full backup failed: ${err.message}`, 'err'))
+        .finally(() => { fullBackupBtn.disabled = false; });
+    });
+
+    btnRow.append(refreshBtn, trimBtn, fullBackupBtn);
+    update();
+    return makeCard(
+      'Storage',
+      statsEl,
+      quotaEl,
+      btnRow,
+      el('div', 'muted', 'Trimming removes only pictures placed in Skip that were flagged blurry from the open stage. They stay in All pictures until you delete them there. Sorted and starred pictures are never touched.')
+    );
+  }
+
+  // A browser can't read a text file much longer than this
+  const MAX_ONE_FILE = 450 * 1024 * 1024;
+
+  // “Open files” brings all of it back
+  async function exportFullBackup() {
+    await savedSessions();
+    const backup = await buildOldBackup(MAX_ONE_FILE);
+    const { sessions, frames } = backup;
+    const faceRows = await FaceBank.listAll().catch(() => []);
+    const faces = {};
+    for (const row of faceRows) {
+      if (row && row.groupId && plainObject(row.members)) faces[row.groupId] = row.members;
+    }
+    const payload = { ...backup, format: 'kpop-fit-rater-full-backup', version: 1, faces };
+    const fname = `kpop-fit-rater-full-backup-${today()}.json`;
+    downloadBlob(new Blob([JSON.stringify(payload)], { type: 'application/json' }), fname);
+    logStatus(`Exported full backup (${plural(sessions.length, 'stage')}, ${plural(frames.length, 'picture')}, ${plural(Object.keys(faces).length, 'face group')}) to ${fname}.`, 'ok');
   }
 
   function renderTagsCard() {
@@ -18639,6 +19417,36 @@
     return card;
   }
 
+  function renderSparkline(points) {
+    const w = 160;
+    const h = 32;
+    const pad = 4;
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+    svg.setAttribute('width', String(w));
+    svg.setAttribute('height', String(h));
+    svg.setAttribute('aria-hidden', 'true');
+    const xs = points.map((_, i) => pad + (i / Math.max(1, points.length - 1)) * (w - pad * 2));
+    const ys = points.map((p) => h - pad - (clamp(p.score, 0, 10) / 10) * (h - pad * 2));
+    const poly = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
+    poly.setAttribute('fill', 'none');
+    poly.setAttribute('stroke', '#38bdf8');
+    poly.setAttribute('stroke-width', '2');
+    poly.setAttribute('stroke-linecap', 'round');
+    poly.setAttribute('stroke-linejoin', 'round');
+    poly.setAttribute('points', xs.map((x, i) => `${x.toFixed(1)},${ys[i].toFixed(1)}`).join(' '));
+    svg.appendChild(poly);
+    for (let i = 0; i < points.length; i++) {
+      const dot = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+      dot.setAttribute('cx', xs[i].toFixed(1));
+      dot.setAttribute('cy', ys[i].toFixed(1));
+      dot.setAttribute('r', i === points.length - 1 ? '3' : '2');
+      dot.setAttribute('fill', i === points.length - 1 ? '#f8fafc' : '#38bdf8');
+      svg.appendChild(dot);
+    }
+    return svg;
+  }
+
   function renderHistoryStats(rows, groupNames, token) {
     if (rows.length === 0) {
       bodyEl.appendChild(makeEmptyState('Rate a few outfits first. Averages and rankings show up here.', 'Go to Stages', () => {
@@ -18782,6 +19590,24 @@
       }
       statsGrid.appendChild(tagCard);
     }
+    const tagCorr = computeTagScoreCorrelation(filteredRows, statsGroupFilter);
+    if (tagCorr.tags.length > 0) {
+      const impactCard = el('div', 'card');
+      impactCard.appendChild(el('strong', '', 'Tag Impact (vs. Avg)'));
+      for (const t of tagCorr.tags.slice(0, 10)) {
+        const row = el('div', 'stat-row');
+        const head = el('div', 'stat-head');
+        const sign = t.delta >= 0 ? '+' : '';
+        head.append(el('span', '', `${t.tag} (${t.count})`), el('span', 'stat-num', `${t.avg.toFixed(1)} (${sign}${t.delta.toFixed(1)})`));
+        const track = el('div', 'stat-bar-track');
+        const fill = el('div', `stat-bar-fill tier-${scoreToTier(t.avg).toLowerCase()}`);
+        fill.style.width = `${clamp(t.avg * 10, 6, 100)}%`;
+        track.appendChild(fill);
+        row.append(head, track);
+        impactCard.appendChild(row);
+      }
+      statsGrid.appendChild(impactCard);
+    }
     if (statsGrid.children.length > 0) bodyEl.appendChild(statsGrid);
 
     if (eraStats.length > 0) {
@@ -18854,6 +19680,22 @@
         lbCard.appendChild(rowBtn);
 
         if (isSelected) {
+          const trend = computeMemberTrend(filteredRows, m.name, statsGroupFilter);
+          if (trend.length >= 2) {
+            const trendWrap = el('div', 'row');
+            trendWrap.style.gap = '10px';
+            trendWrap.style.alignItems = 'center';
+            trendWrap.style.margin = '6px 0 8px';
+            const first = trend[0].score;
+            const last = trend[trend.length - 1].score;
+            const delta = last - first;
+            const sign = delta >= 0 ? '+' : '';
+            trendWrap.append(
+              renderSparkline(trend),
+              el('span', 'muted', `Trend (${trend.length} stages): ${first.toFixed(1)} → ${last.toFixed(1)} (${sign}${delta.toFixed(1)})`)
+            );
+            lbCard.appendChild(trendWrap);
+          }
           const best = getMemberBestFits(filteredRows, m.name, statsGroupFilter, 3);
           if (best.length > 0) {
             const gallery = el('div', 'best-gallery');
@@ -18892,6 +19734,44 @@
       }
     }
     bodyEl.appendChild(lbCard);
+
+    if (stats.members.length > 0) {
+      const bestGridCard = el('div', 'card');
+      bestGridCard.appendChild(el('strong', '', 'Best Fit per Member'));
+      const gallery = el('div', 'best-gallery');
+      for (const m of stats.members.slice(0, 20)) {
+        const [fit] = getMemberBestFits(filteredRows, m.name, statsGroupFilter, 1);
+        if (!fit) continue;
+        const tile = el('div', 'best-tile');
+        if (fit.frameId) {
+          const im = document.createElement('img');
+          im.className = 'best-thumb';
+          im.alt = `${m.name} best fit`;
+          getThumbUrl(fit.frameId).then((url) => {
+            if (token === renderToken && url) im.src = url;
+          }).catch(() => {});
+          tile.appendChild(im);
+        } else {
+          tile.appendChild(el('div', 'best-thumb cmp-empty', 'No photo'));
+        }
+        const sHead = el('div', 'stat-head');
+        sHead.append(
+          el('span', '', m.name),
+          el('span', `tier-pill tier-${(fit.tier || 'd').toLowerCase()}`, `${fit.score.toFixed(1)} ${fit.tier || ''}`)
+        );
+        tile.appendChild(sHead);
+        tile.appendChild(el('div', 'muted', [fit.song || fit.show || videoOf(fit.videoId), fit.date || ''].filter(Boolean).join(' · ')));
+        const openFit = el('button', 'btn sm', 'Open');
+        openFit.type = 'button';
+        openFit.addEventListener('click', () => openSavedSession(fit.videoId));
+        tile.appendChild(openFit);
+        gallery.appendChild(tile);
+      }
+      if (gallery.children.length > 0) {
+        bestGridCard.appendChild(gallery);
+        bodyEl.appendChild(bestGridCard);
+      }
+    }
   }
 
   // Swaps a thumbnail for the full picture once that has loaded
@@ -19720,9 +20600,11 @@
 
   async function storeOldBackup(text) {
     const backup = JSON.parse(text);
-    if (backup.format !== 'kpop-fit-rater-backup') throw new Error('This is not a Fit Rater package or backup.');
+    if (!['kpop-fit-rater-backup', 'kpop-fit-rater-full-backup'].includes(backup.format)) throw new Error('This is not a Fit Rater package or backup.');
     const photos = (backup.frames || []).filter((f) => f && f.id && f.dataUrl);
-    return storeEverything({ ...backup, sessions: backup.sessions || [], photos }, (p) => dataUrlToBlobSync(p.dataUrl));
+    const res = await storeEverything({ ...backup, sessions: backup.sessions || [], photos }, (p) => dataUrlToBlobSync(p.dataUrl));
+    if (plainObject(backup.faces)) await addSavedFaces(backup.faces);
+    return res;
   }
 
   // Shows what arrived without interrupting typing or dragging
@@ -19891,7 +20773,8 @@
   }
 
   // One JSON file in the format of version 2.10.0 and earlier
-  async function buildOldBackup() {
+  async function buildOldBackup(limit = Infinity) {
+    let size = 0;
     const sessions = await SessionStore.listSessions();
     const frameIds = await SessionStore.listAllFrameIds();
     const frames = [];
@@ -19901,6 +20784,8 @@
       if (!f || !(f.blob instanceof Blob)) continue;
       const dataUrl = await blobToBase64(f.blob);
       const thumbUrl = t && t.blob instanceof Blob ? await blobToBase64(t.blob) : '';
+      size += dataUrl.length + thumbUrl.length;
+      if (size > limit) throw new Error('too many pictures for one file. Use “Back up everything” instead, which saves several.');
       frames.push({
         id: f.id,
         schemaVersion: f.schemaVersion || SCHEMA_VERSION,
