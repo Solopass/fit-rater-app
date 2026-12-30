@@ -5,7 +5,7 @@
   // =========================================================================
   // 1. Config & Seed Data (Pure)
   // =========================================================================
-  const SCRIPT_VERSION = '4.5.0'; // Shown in the panel; keep in step with @version
+  const SCRIPT_VERSION = '4.5.1'; // Shown in the panel; keep in step with @version
   const IN_APP = true; // The Fit Rater app is built from this file, with this set to true
   const SCHEMA_VERSION = 1;
   const DB_NAME = 'kpop-fit-rater';
@@ -1422,6 +1422,10 @@
     cardLayout: 'grid',
     customThemeBg: '#0f0f14',
     customThemeAccent: '#8b5cf6',
+    exportFormat: 'png', // 'png' | 'jpeg' | 'webp'
+    exportScale: 0, // 0 = auto, 1 = 1x, 2 = 2x
+    showSafeZones: false, // preview-only IG/TikTok safe margin guides
+    captionTemplate: '', // '' = DEFAULT_CAPTION_TEMPLATE
     tags: null, // null = DEFAULT_TAGS
     ...Object.fromEntries(['cardTheme', 'photoSize', 'lookColors', 'cardArrange', 'cardPictures', 'cardColumns', 'capturesLayout'].map((key) => [key, SETTING_OPTIONS[key][0][0]])),
   });
@@ -1444,8 +1448,11 @@
     } else {
       out.tags = null;
     }
-    for (const key of ['guessWho', 'rememberFaces', 'cardStory', 'cardGroup', 'cardEach', 'showAverage', 'showMvp', 'showScores', 'showRankStrip', 'cardWatermark', 'showVideoUrlOnCard', 'cardCaps', 'showNames']) out[key] = Boolean(out[key]);
+    for (const key of ['guessWho', 'rememberFaces', 'cardStory', 'cardGroup', 'cardEach', 'showAverage', 'showMvp', 'showScores', 'showRankStrip', 'cardWatermark', 'showVideoUrlOnCard', 'cardCaps', 'showNames', 'showSafeZones']) out[key] = Boolean(out[key]);
     out.guessLimit = ['strict', 'balanced', 'more'].includes(out.guessLimit) ? out.guessLimit : 'balanced';
+    out.exportFormat = ['png', 'jpeg', 'webp'].includes(out.exportFormat) ? out.exportFormat : 'png';
+    out.exportScale = [0, 1, 2].includes(out.exportScale) ? out.exportScale : 0;
+    out.captionTemplate = typeof out.captionTemplate === 'string' ? out.captionTemplate.slice(0, 280) : '';
     out.cardFooter = typeof out.cardFooter === 'string' ? out.cardFooter.slice(0, 80) : '';
     out.cardEraBadge = normalizeEraBadge(out.cardEraBadge);
     out.cardAccentFrame = normalizeAccentFrame(out.cardAccentFrame);
@@ -2281,6 +2288,7 @@
     const meta = sess.meta || {};
     const slug = (v) => String(v || '').replace(/[^a-zA-Z0-9]+/g, '').toLowerCase();
     const tags = [slug(groupName), slug(meta.song), 'kpop', 'kpopfits'].filter(Boolean).map((t) => `#${t}`);
+    const cleanHandle = String(s.handle || '').replace(/^@+/, '').trim();
     const values = {
       group: String(groupName || '').trim(),
       song: String(meta.song || '').trim(),
@@ -2288,7 +2296,7 @@
       date: String(meta.date || '').trim(),
       avg: stats.average !== null ? stats.average.toFixed(1) : '—',
       mvp: stats.mvpNames.length ? stats.mvpNames.join(', ') : '—',
-      handle: s.handle ? `@${String(s.handle).replace(/^@/, '').trim()}` : '',
+      handle: cleanHandle ? `@${cleanHandle}` : '',
       hashtags: [...new Set(tags)].join(' '),
     };
     return String(template || DEFAULT_CAPTION_TEMPLATE)
@@ -2995,6 +3003,22 @@
   }
 
   // Moves pictures to a member, a pile, or back to unsorted ('')
+  // Pictures taken within 0.15 seconds of each other, all but the best one: one that has to stay, or the
+  // sharpest. Counted from the first of each group, so a fast burst is thinned out but never becomes one picture.
+  function nearDuplicates(list, canDrop = () => true, sharpness = {}) {
+    const groups = [];
+    for (const p of list.filter((x) => Number.isFinite(x.time)).sort((a, b) => a.time - b.time)) {
+      const group = groups[groups.length - 1];
+      if (group && p.time - group[0].time < 0.149) group.push(p);
+      else groups.push([p]);
+    }
+    return groups.flatMap((group) => {
+      const loose = group.filter(canDrop);
+      const best = loose.length < group.length ? null : loose.reduce((a, b) => ((sharpness[b.id] || 0) > (sharpness[a.id] || 0) ? b : a));
+      return loose.filter((p) => p !== best).map((p) => p.id);
+    });
+  }
+
   function placePictures(s, ids, to, { timeOf = () => null, isBlurry = () => false } = {}) {
     if (to && !isPile(to) && !s.members[to]) return;
     const moving = new Set(ids);
@@ -5668,10 +5692,17 @@
   }
 
   const RANGE_STORE_PREFIX = 'kfr-range:';
+  function rangeStore() {
+    if (typeof localStorage !== 'undefined') return localStorage;
+    if (typeof sessionStorage !== 'undefined') return sessionStorage;
+    return null;
+  }
+
   function loadCaptureRange(videoId) {
-    if (!videoId || typeof sessionStorage === 'undefined') return { inSec: null, outSec: null };
+    const store = rangeStore();
+    if (!videoId || !store) return { inSec: null, outSec: null };
     try {
-      const raw = sessionStorage.getItem(`${RANGE_STORE_PREFIX}${videoId}`);
+      const raw = store.getItem(`${RANGE_STORE_PREFIX}${videoId}`);
       if (!raw) return { inSec: null, outSec: null };
       const parsed = JSON.parse(raw);
       return {
@@ -5684,20 +5715,29 @@
   }
 
   function saveCaptureRange(videoId, range) {
-    if (!videoId || typeof sessionStorage === 'undefined') return;
+    const store = rangeStore();
+    if (!videoId || !store) return;
     try {
       if (!range || (range.inSec === null && range.outSec === null)) {
-        sessionStorage.removeItem(`${RANGE_STORE_PREFIX}${videoId}`);
+        store.removeItem(`${RANGE_STORE_PREFIX}${videoId}`);
       } else {
-        sessionStorage.setItem(`${RANGE_STORE_PREFIX}${videoId}`, JSON.stringify(range));
+        store.setItem(`${RANGE_STORE_PREFIX}${videoId}`, JSON.stringify(range));
       }
     } catch (_) {}
   }
+
+  const rangeLabel = ({ inSec, outSec }) => (inSec === null && outSec === null ? ''
+    : `${inSec === null ? 'start' : formatTime(inSec)} to ${outSec === null ? 'end' : formatTime(outSec)}`);
 
   function setRangeMark(which) {
     const pageId = currentPageVideoId();
     const video = getVideoElement();
     if (!pageId || !video || !Number.isFinite(video.currentTime)) return;
+    if (isAdShowing()) {
+      logStatus('Wait for the ad to end, then set the mark.', 'warn');
+      videoToast('Wait for the ad to end');
+      return;
+    }
     const cur = loadCaptureRange(pageId);
     const t = Math.max(0, Math.round(video.currentTime * 10) / 10);
     if (which === 'in') {
@@ -5709,6 +5749,7 @@
     }
     saveCaptureRange(pageId, cur);
     logStatus(`Capture range ${which.toUpperCase()} set to ${formatTime(t)}.`, 'ok');
+    videoToast(`Whole stage: ${rangeLabel(cur)}`);
     renderActiveTab();
   }
 
@@ -5726,11 +5767,11 @@
     row.style.marginTop = '6px';
     const inBtn = el('button', 'btn sm', range.inSec !== null ? `In ${formatTime(range.inSec)}` : 'Set In');
     inBtn.type = 'button';
-    inBtn.title = 'Mark the start timestamp for Whole stage capture (saved across refresh)';
+    inBtn.title = 'Mark the start timestamp for Whole stage capture (Alt+Shift+I)';
     inBtn.addEventListener('click', () => setRangeMark('in'));
     const outBtn = el('button', 'btn sm', range.outSec !== null ? `Out ${formatTime(range.outSec)}` : 'Set Out');
     outBtn.type = 'button';
-    outBtn.title = 'Mark the end timestamp for Whole stage capture (saved across refresh)';
+    outBtn.title = 'Mark the end timestamp for Whole stage capture (Alt+Shift+O)';
     outBtn.addEventListener('click', () => setRangeMark('out'));
     row.append(inBtn, outBtn);
     if (range.inSec !== null || range.outSec !== null) {
@@ -5851,8 +5892,9 @@
       if (!video || !Number.isFinite(video.duration)) throw new Error('this needs a finished video that has loaded, not a live one.');
       start = video.currentTime;
       const range = loadCaptureRange(pageId);
-      const fromSec = range.inSec !== null ? clamp(range.inSec, 0, video.duration) : (settings.stageFrom === 'here' ? start : 0);
-      const endSec = range.outSec !== null && range.outSec > fromSec ? Math.min(video.duration, range.outSec + 1) : video.duration; // stageMoments leaves out the last second
+      const fromSec = range.inSec !== null ? clamp(range.inSec, 0, video.duration) : (settings.stageFrom === 'here' && (range.outSec === null || start < range.outSec) ? start : 0);
+      const endSec = range.outSec !== null ? Math.min(video.duration, range.outSec + 1) : video.duration; // stageMoments leaves out the last second
+      run.range = rangeLabel(range); // Marks stay with the video, so the message says when they limit it
       const { step, times } = stageMoments(fromSec, endSec, settings.stageEvery);
       const moments = momentsLeft(times, step, session.staging.map((x) => x.time));
       nothingLeft = moments.length === 0;
@@ -5938,9 +5980,10 @@
     }
     const pictures = `${count} picture${count === 1 ? '' : 's'}`;
     const left = run.blurry ? `, ${run.blurry} blurry left out` : '';
-    let text = `Stage captured: ${pictures}${left}`;
+    const part = run.range ? ` (${run.range})` : '';
+    let text = `Stage captured${part}: ${pictures}${left}`;
     if (problem) text = `Stage capture stopped: ${problem} ${pictures} kept.`;
-    else if (nothingLeft) text = 'Every moment of this stage is already captured';
+    else if (nothingLeft) text = `Every moment of this stage${part} is already captured`;
     else if (!run.finished) text = `Stopped: ${pictures} kept${left}. Press again to go on`;
     logStatus(text, problem ? 'err' : 'ok');
     videoToast(text, 5000);
@@ -10607,8 +10650,11 @@
 
   // While you split a group shot, Undo is about its boxes
   function undoOrRedo(back) {
-    if (back && activeTab === 'sort' && view.split) undoSplitBox();
-    else timeTravel(back);
+    if (activeTab === 'sort' && view.split) {
+      if (back) undoSplitBox();
+      return;
+    }
+    timeTravel(back);
   }
 
   function timeTravel(back) {
@@ -11025,7 +11071,7 @@
     }
     if (event.ctrlKey || event.metaKey) {
       if (code === 'KeyZ' && session) done(() => undoOrRedo(!event.shiftKey));
-      else if (code === 'KeyY' && session) done(() => timeTravel(false));
+      else if (code === 'KeyY' && session) done(() => undoOrRedo(false));
       else if (code === 'KeyA' && activeTab === 'sort' && view.grid) done(pickAll);
       return;
     }
@@ -15451,6 +15497,8 @@
     renderActiveTab();
   }
 
+  const showdownPick = {};
+
   function drawShowdown() {
     const pairs = tiedPairs();
     if (!pairs.length) {
@@ -15460,14 +15508,28 @@
     const [aId, bId, tiedScore] = pairs[0];
     const cardOf = (id, otherId, sideKey) => {
       const m = session.members[id];
-      const picId = m.frameId || (ownPictures(id)[0] || {}).id || '';
-      return h('button', {
-        className: 'rival',
-        title: `Pick ${m.name} to win this tie (${sideKey})`,
-        on: { click: () => pickShowdownWinner(id, otherId) },
-      },
-      picId ? h('img', { alt: m.name, src: urlOf(picId) }) : h('span', { className: 'fr-wait', text: 'No photo' }),
-      h('b', { text: `${m.name} ${sideKey}`, style: { color: placeColor(id) } }));
+      const own = ownPictures(id).map((p) => p.id);
+      const pics = [...new Set([m.frameId, ...own].filter(Boolean))];
+      const keyName = `${session.videoId}:${id}`;
+      const idx = pics.length ? ((showdownPick[keyName] || 0) % pics.length + pics.length) % pics.length : 0;
+      const picId = pics[idx] || '';
+      const cycle = (delta, e) => {
+        e.stopPropagation();
+        showdownPick[keyName] = (idx + delta + pics.length) % pics.length;
+        renderActiveTab();
+      };
+      return h('div', { className: 'rival' },
+        h('button', {
+          className: 'flat',
+          style: { display: 'grid', 'place-items': 'center', width: '100%', height: '100%', padding: '0', 'min-height': '0', background: 'none' },
+          title: `Pick ${m.name} to win this tie (${sideKey})`,
+          on: { click: () => pickShowdownWinner(id, otherId) },
+        }, picId ? h('img', { alt: m.name, src: urlOf(picId) }) : h('span', { className: 'fr-wait', text: 'No photo' })),
+        h('div', { className: 'row', style: { gap: '8px', 'align-items': 'center' } },
+          pics.length > 1 && h('button', { className: 'flat', 'aria-label': `Previous ${m.name} photo`, text: '‹', on: { click: (e) => cycle(-1, e) } }),
+          h('button', { className: 'flat', title: `Pick ${m.name} to win this tie (${sideKey})`, on: { click: () => pickShowdownWinner(id, otherId) } },
+            h('b', { text: `${m.name} ${sideKey}`, style: { color: placeColor(id) } })),
+          pics.length > 1 && h('button', { className: 'flat', 'aria-label': `Next ${m.name} photo`, text: '›', on: { click: (e) => cycle(1, e) } })));
     };
     screenEl.replaceChildren(h('div', { className: 'gbox' },
       h('div', { className: 'row gbar' },
@@ -15626,9 +15688,9 @@
     jpeg: { mime: 'image/jpeg', ext: 'jpg', quality: 0.94, label: 'JPEG' },
     webp: { mime: 'image/webp', ext: 'webp', quality: 0.92, label: 'WebP' },
   };
-  let exportFormat = 'png';
-  let exportScaleOverride = 0; // 0 = auto
-  const exportSpec = () => EXPORT_FORMATS[exportFormat] || EXPORT_FORMATS.png;
+  const currentExportFormat = () => (settings && EXPORT_FORMATS[settings.exportFormat] ? settings.exportFormat : 'png');
+  const currentExportScale = () => (settings && [1, 2].includes(settings.exportScale) ? settings.exportScale : 0);
+  const exportSpec = () => EXPORT_FORMATS[currentExportFormat()];
   const extForBlob = (blob, fallback) => {
     const t = blob && blob.type;
     if (t === 'image/png') return 'png';
@@ -15639,7 +15701,8 @@
 
   // Small cards twice as sharp as the social networks show them, unless that would be huge
   function savedScale() {
-    if (exportScaleOverride > 0) return exportScaleOverride;
+    const override = currentExportScale();
+    if (override > 0) return override;
     const people = isEachCard() ? 1 : cardPeople().length;
     return settings.cardLayout === 'frames' && people > 8 ? 1.5 : settings.cardLayout === 'tierlist' ? 1 : 2;
   }
@@ -15732,6 +15795,7 @@
         meta.push({ name: entry.name, size: bytes.length, crc: crc32(bytes), date: now });
         parts.push(bytes);
       }
+      if (session !== stage) return;
       const { locals, directory } = buildZipHeaders(meta);
       const zipParts = [];
       for (let i = 0; i < parts.length; i++) zipParts.push(locals[i], parts[i]);
@@ -15744,7 +15808,7 @@
 
   function copyCard() {
     return whileSaving(async () => {
-      const name = cardFileName();
+      const name = cardFileName(cardMember(), 'png');
       // The browser wants the promise right away, while the key press still counts
       const picture = finishedCard().then((canvas) => canvasToBlob(canvas, 'image/png', 1));
       try {
@@ -15763,10 +15827,8 @@
       .catch((err) => logStatus(`Copy failed: ${err.message}`, 'err'));
   }
 
-  let showSafeZones = false;
-
   function copyCardCaption() {
-    const caption = formatPostCaption(session, groupNameOf(session), settings);
+    const caption = formatPostCaption(session, groupNameOf(session), settings, settings.captionTemplate || undefined);
     navigator.clipboard.writeText(caption)
       .then(() => logStatus('Copied post caption.', 'ok'))
       .catch((err) => logStatus(`Copy failed: ${err.message}`, 'err'));
@@ -15790,7 +15852,7 @@
       canvas.setAttribute('role', 'img');
       canvas.setAttribute('aria-label', 'The card');
       const shape = cardShape(settings);
-      const safeGuide = showSafeZones
+      const safeGuide = settings.showSafeZones
         ? h('div', {
           className: `safe-zone ${shape === '9:16' ? 'is-story' : 'is-feed'}`,
           'aria-hidden': 'true',
@@ -16024,9 +16086,9 @@
       fold('spacing', 'Spacing and corners', spacing),
       fold('order', 'Order of members', () => [orderList(), ordered]),
       fold('more', 'More', () => [
-        h('div', { className: 'seg', role: 'group', 'aria-label': 'Export format' }, Object.entries(EXPORT_FORMATS).map(([id, info]) => pressable(info.label, exportFormat === id, () => { exportFormat = id; renderActiveTab(); }))),
-        h('div', { className: 'seg', role: 'group', 'aria-label': 'Export scale' }, [[0, 'Auto'], [1, '1×'], [2, '2×']].map(([val, label]) => pressable(label, exportScaleOverride === val, () => { exportScaleOverride = val; renderActiveTab(); }))),
-        toggleRow('Safe-zone guides (preview)', showSafeZones, () => { showSafeZones = !showSafeZones; renderActiveTab(); }, { title: 'Shows IG/TikTok UI safe margins on the preview only — never exported' }),
+        h('div', { className: 'seg', role: 'group', 'aria-label': 'Export format' }, Object.entries(EXPORT_FORMATS).map(([id, info]) => pressable(info.label, currentExportFormat() === id, () => { patchSettings({ exportFormat: id }); renderActiveTab(); }))),
+        h('div', { className: 'seg', role: 'group', 'aria-label': 'Export scale' }, [[0, 'Auto'], [1, '1×'], [2, '2×']].map(([val, label]) => pressable(label, currentExportScale() === val, () => { patchSettings({ exportScale: val }); renderActiveTab(); }))),
+        toggleRow('Safe-zone guides (preview)', Boolean(settings.showSafeZones), () => { patchSettings({ showSafeZones: !settings.showSafeZones }); renderActiveTab(); }, { title: 'Shows IG/TikTok UI safe margins on the preview only — never exported' }),
         h('button', { text: 'Copy post caption', on: { click: copyCardCaption } }),
         h('button', { text: 'Copy as text', on: { click: copyCardText } }),
         h('button', { text: 'Save scores and links (JSON)', on: { click: saveStageData } }),
@@ -16462,6 +16524,7 @@
       ['Font', compareSnapshot.cardFont, settings.cardFont || 'own'],
       ['Pattern', compareSnapshot.cardPattern, settings.cardPattern || 'own'],
       ['Bg', compareSnapshot.cardBack || 'default', settings.cardBack || 'default'],
+      ['Text', compareSnapshot.cardInk || 'default', settings.cardInk || 'default'],
       ['Accent', compareSnapshot.cardMark || 'default', settings.cardMark || 'default'],
     ].filter(([, a, b]) => a !== b);
     const summary = rows.length
@@ -17350,8 +17413,10 @@
         title: 'Pick a color from the screen',
         on: {
           click: async () => {
+            const stage = session;
             try {
               const res = await new window.EyeDropper().open();
+              if (session !== stage) return;
               if (res && res.sRGBHex) { onPick(res.sRGBHex); renderActiveTab(); }
             } catch (_) {}
           },
@@ -18108,7 +18173,7 @@
 
   function renderAppSettingsTab(token) {
     const [leftCol, rightCol] = addSplit('even');
-    leftCol.append(renderTagsCard(), renderRatingCard(), renderGuessCard(token));
+    leftCol.append(renderTagsCard(), renderRatingCard(), renderCaptionCard(), renderGuessCard(token));
     rightCol.append(renderAppBackupCard(token), renderFilesCard(token), renderStorageCard(token));
   }
 
@@ -18130,17 +18195,47 @@
       .map((p) => p.id);
   }
 
+  // Pictures cut from one group shot share its time but show different people, so they don't count
+  const uncutPictures = () => (session ? allPictures().filter((p) => !isCut(session, p.id)) : []);
+
   function nearDuplicateFrameCount() {
-    if (!session || typeof allPictures !== 'function') return 0;
-    const times = allPictures()
-      .map((p) => (Number.isFinite(p.time) ? p.time : null))
-      .filter((t) => t !== null)
-      .sort((a, b) => a - b);
-    let dupes = 0;
-    for (let i = 1; i < times.length; i++) {
-      if (times[i] - times[i - 1] < 0.15) dupes++;
-    }
-    return dupes;
+    return nearDuplicates(uncutPictures()).length;
+  }
+
+  // Skipping deletes nothing, so pictures from "Keep every capture" count too
+  function nearDuplicateFrameIds() {
+    if (!session) return [];
+    const safe = new Set([...session.stars, ...Object.values(session.cuts || {}).map((c) => c.from)]);
+    return nearDuplicates(uncutPictures(), (p) => !p.to && !safe.has(p.id), sharpness);
+  }
+
+  function renderCaptionCard() {
+    const inp = document.createElement('input');
+    inp.type = 'text';
+    inp.maxLength = 280;
+    inp.value = settings.captionTemplate || '';
+    inp.placeholder = DEFAULT_CAPTION_TEMPLATE;
+    inp.setAttribute('aria-label', 'Post caption template');
+    inp.style.width = '100%';
+    inp.addEventListener('change', () => {
+      patchSettings({ captionTemplate: inp.value.trim() });
+      logStatus('Saved caption template.', 'ok');
+    });
+    const reset = el('button', 'btn sm', 'Reset');
+    reset.type = 'button';
+    reset.addEventListener('click', () => {
+      inp.value = '';
+      patchSettings({ captionTemplate: '' });
+      renderActiveTab();
+    });
+    const row = el('div', 'row');
+    row.append(reset);
+    return makeCard(
+      'Post caption',
+      el('div', 'muted', 'Template for “Copy post caption” on Card. Placeholders: {group} {song} {show} {date} {avg} {mvp} {handle} {hashtags}.'),
+      inp,
+      row
+    );
   }
 
   function renderStorageCard(token) {
@@ -18151,12 +18246,17 @@
     refreshBtn.type = 'button';
     const trimBtn = el('button', 'btn sm', 'Trim skipped blurry');
     trimBtn.type = 'button';
+    const dupBtn = el('button', 'btn sm', 'Skip near-dupes');
+    dupBtn.type = 'button';
 
     const update = () => {
       const skippedIds = skippedBlurryFrameIds();
       const dupes = nearDuplicateFrameCount();
+      const dupIds = nearDuplicateFrameIds();
       trimBtn.disabled = !skippedIds.length;
       trimBtn.textContent = skippedIds.length ? `Trim ${skippedIds.length} skipped blurry` : 'No skipped blurry shots';
+      dupBtn.disabled = !dupIds.length;
+      dupBtn.textContent = dupIds.length ? `Skip ${dupIds.length} near-dupes` : 'No unsorted near-dupes';
 
       Promise.all([
         SessionStore.listSessions().catch(() => []),
@@ -18164,7 +18264,7 @@
         FaceBank.listAll().catch(() => []),
       ]).then(([sessions, frameIds, faceGroups]) => {
         if (token !== renderToken) return;
-        const dupeNote = dupes > 0 ? ` · ${plural(dupes, 'near-duplicate timestamp')}` : '';
+        const dupeNote = dupes > 0 ? ` · ${plural(dupes, 'near-duplicate picture')}` : '';
         statsEl.textContent = `${plural(sessions.length, 'stage')} · ${plural(frameIds.length, 'picture')} · ${plural(faceGroups.length, 'saved face group')}${dupeNote}`;
       });
 
@@ -18218,7 +18318,18 @@
         .finally(() => { fullBackupBtn.disabled = false; });
     });
 
-    btnRow.append(refreshBtn, trimBtn, fullBackupBtn);
+    dupBtn.title = 'Of unsorted pictures taken within 0.15 seconds, keeps the sharpest and moves the others to Skip. Undo takes it back.';
+    dupBtn.addEventListener('click', () => {
+      const ids = nearDuplicateFrameIds();
+      if (!ids.length || !session) return;
+      edit(`skipping ${plural(ids.length, 'near-duplicate picture')}`, (s) => {
+        placePictures(s, ids, SKIP_PILE, pictureContext);
+      });
+      logStatus(`Skipped ${plural(ids.length, 'near-duplicate picture')}.`, 'ok');
+      update();
+    });
+
+    btnRow.append(refreshBtn, trimBtn, dupBtn, fullBackupBtn);
     update();
     return makeCard(
       'Storage',
@@ -21038,6 +21149,15 @@
       event.preventDefault();
       event.stopPropagation();
       toggleDrawer();
+      return;
+    }
+
+    if (event.altKey && event.shiftKey && !event.ctrlKey && !event.metaKey && (event.code === 'KeyI' || event.code === 'KeyO') &&
+      !Object.values(settings.hotkeys).some((hk) => matchesHotkey(event, hk))) {
+      if (!currentPageVideoId()) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setRangeMark(event.code === 'KeyI' ? 'in' : 'out');
       return;
     }
 
